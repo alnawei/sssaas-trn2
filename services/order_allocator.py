@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import Optional
 
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from models import ActivationCode, MicroDepositOrder, SaaSOrder, SystemConfig, Tenant, WithdrawOrder
@@ -307,21 +308,6 @@ async def redeem_activation_code_atomic(
     """
     from utils.crypto import secret_manager
 
-    existing_tenant = await session.scalar(
-        select(Tenant).where(Tenant.owner_tg_id == tg_user_id).with_for_update()
-    )
-    if existing_tenant:
-        return {"ok": False, "reason": "already_tenant", "error": "⚠️ 您当前已经是代理，无需重复激活！"}
-
-    candidate_hashes = secret_manager.all_token_hashes(bot_token)
-    dup_token_tenant = await session.scalar(
-        select(Tenant).where(
-            (Tenant.bot_token_hash.in_(candidate_hashes)) | (Tenant.bot_token == bot_token)
-        )
-    )
-    if dup_token_tenant:
-        return {"ok": False, "reason": "token_in_use", "error": "❌ 该 Bot Token 已被其他账号绑定，请更换全新 Token。"}
-
     code_obj = await session.scalar(
         select(ActivationCode)
         .where(ActivationCode.code == code_str)
@@ -330,6 +316,21 @@ async def redeem_activation_code_atomic(
     )
     if not code_obj or code_obj.is_used:
         return {"ok": False, "reason": "code_invalid", "error": "❌ 激活码无效或已被他人使用，请联系管理员。"}
+
+    existing_tenant = await session.scalar(
+        select(Tenant.id).where(Tenant.owner_tg_id == tg_user_id)
+    )
+    if existing_tenant is not None:
+        return {"ok": False, "reason": "already_tenant", "error": "⚠️ 您当前已经是代理，无需重复激活！"}
+
+    candidate_hashes = secret_manager.all_token_hashes(bot_token)
+    dup_token_tenant = await session.scalar(
+        select(Tenant.id).where(
+            (Tenant.bot_token_hash.in_(candidate_hashes)) | (Tenant.bot_token == bot_token)
+        )
+    )
+    if dup_token_tenant is not None:
+        return {"ok": False, "reason": "token_in_use", "error": "❌ 该 Bot Token 已被其他账号绑定，请更换全新 Token。"}
 
     now = utc_now()
     claim_res = await session.execute(
@@ -360,7 +361,10 @@ async def redeem_activation_code_atomic(
 
     new_tenant = Tenant(**tenant_kwargs)
     session.add(new_tenant)
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError:
+        return {"ok": False, "reason": "tenant_or_token_conflict", "error": "❌ 账号或 Bot Token 已绑定，请勿重复激活。"}
 
     return {
         "ok": True,
