@@ -29,31 +29,38 @@ from config import REDIS_URL
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 
+from utils.crypto import (
+    TokenDecryptionError,
+    install_sensitive_log_filter,
+    secret_manager,
+)
+
+install_sensitive_log_filter()
+
+
 async def init_system_config():
-    """💡 核心：系统全局配置自动化自检与超管双向同步引擎"""
+    """💡 核心：系统全局配置自动化自检与超管双向同步引擎（数据库异常时 fail-fast 阻止带病启动）"""
     logging.info("⚙️ 正在执行系统全局配置自检与超管防线核对...")
     try:
         async with AsyncSessionLocal() as session:
             stmt = select(SystemConfig).where(SystemConfig.id == 1)
             config = (await session.execute(stmt)).scalar_one_or_none()
-            
-            # 兜底规范地址（对齐 nullable=False 约束）
+
             dummy_address = "T111111111111111111111111111111111"
             local_super_admin_id = str(SUPER_ADMIN_ID).strip()
-            
+
             if not config:
                 logging.warning("⚠️ [自检引擎] 检测到全新部署环境，正在自动初始化全局配置...")
                 config = SystemConfig(
                     id=1,
-                    master_receive_address=dummy_address, # 填入兜底地址防崩溃
+                    master_receive_address=dummy_address,
                     netts_alert_threshold=Decimal("50.00"),
                     tenant_alert_threshold=Decimal("15.00"),
-                    super_admin_tg_id=local_super_admin_id # 自动注入代码里的超管ID
+                    super_admin_tg_id=local_super_admin_id,
                 )
                 session.add(config)
                 logging.info(f"✅ [自检引擎] 全新环境初始化成功！已自动绑定超管专线: {local_super_admin_id}")
             else:
-                # 💡 核心强化：动态覆盖与对齐。代码配置优先级最高！
                 current_db_id = getattr(config, 'super_admin_tg_id', None)
                 if str(current_db_id) != local_super_admin_id:
                     logging.info(f"🔄 [自检引擎] 检测到本地超管配置变更 (DB:{current_db_id} -> Local:{local_super_admin_id})，正在自动同步至数据库...")
@@ -61,27 +68,65 @@ async def init_system_config():
                     logging.info(f"✅ [自检引擎] 超管专线已自动同步更新为: {local_super_admin_id}")
                 else:
                     logging.info("✅ [自检引擎] 数据库与本地超管专线校验通过。")
-            
+
             await session.commit()
-            
+
     except Exception as e:
-        logging.error(f"❌ [自检引擎] 系统配置自动初始化或同步失败: {e}")
-        
-async def startup_all_active_bots():
-    logging.info("🔄 正在从数据库加载存活的租户机器人矩阵...")
-    async with AsyncSessionLocal() as session:
+        logging.critical(f"❌ [自检引擎] 系统配置初始化或数据库连接失败，终止启动: {e}", exc_info=True)
+        raise
+
+
+async def mount_active_tenants(session_maker, manager, sm=None) -> dict:
+    """
+    从数据库加载存活且未封禁的子机器人并逐个解密挂载：
+    - 单个租户 Token 解密失败 (TokenDecryptionError) 严格隔离跳过，绝不拖垮其他租户启动 (修复 F-23)
+    """
+    crypto = sm or secret_manager
+    async with session_maker() as session:
         stmt = select(Tenant).where(Tenant.is_active == True, Tenant.is_banned == False)
         active_tenants = (await session.scalars(stmt)).all()
-        
-    success_count = 0
-    for t in active_tenants:
-        is_success = await bot_manager.mount_bot(t.id, t.bot_token)
-        if is_success:
-            success_count += 1
-        await asyncio.sleep(0.1) 
-    
-    logging.info(f"✅ 成功挂载 {success_count} 个租户子机器人！")
 
+    mounted_ids: list[int] = []
+    decrypt_failed_ids: list[int] = []
+    mount_failed_ids: list[int] = []
+
+    for t in active_tenants:
+        try:
+            plain_token = crypto.decrypt_secret(t.bot_token)
+            if not plain_token:
+                raise TokenDecryptionError("empty decrypted bot token")
+        except TokenDecryptionError as dec_err:
+            logging.critical(
+                "🚨 [Crypto] 租户 #%s Bot Token 解密失败，已隔离跳过（不影响其他租户）: %s",
+                t.id,
+                dec_err,
+            )
+            decrypt_failed_ids.append(t.id)
+            continue
+
+        is_success = await manager.mount_bot(t.id, plain_token)
+        if is_success:
+            mounted_ids.append(t.id)
+        else:
+            mount_failed_ids.append(t.id)
+        await asyncio.sleep(0.1)
+
+    logging.info(
+        "✅ 成功挂载 %d 个租户子机器人（解密隔离失败: %d，挂载失败: %d）！",
+        len(mounted_ids),
+        len(decrypt_failed_ids),
+        len(mount_failed_ids),
+    )
+    return {
+        "mounted_ids": mounted_ids,
+        "decrypt_failed_ids": decrypt_failed_ids,
+        "mount_failed_ids": mount_failed_ids,
+    }
+
+
+async def startup_all_active_bots():
+    logging.info("🔄 正在从数据库加载存活的租户机器人矩阵...")
+    return await mount_active_tenants(AsyncSessionLocal, bot_manager, secret_manager)
 
 
 import os
@@ -94,6 +139,9 @@ async def main():
     logging.info("🚀=========================================🚀")
     logging.info("    Telegram 多租户能量 SaaS 平台正在启动...")
     logging.info("🚀=========================================🚀")
+
+    # 启动前立即校验凭据加密配置（密钥非法或强加密模式缺密钥时 fail-fast）
+    secret_manager.validate_on_startup()
 
     stop_event = asyncio.Event()
     file_lock: LocalFileLock | None = None
@@ -143,7 +191,7 @@ async def main():
         raise SystemExit(1)
 
     try:
-        # 0. 数据库配置自检与底层初始化 (必须第一步执行)
+        # 0. 数据库配置自检与底层初始化 (必须第一步执行，失败则 fail-fast)
         await init_system_config()
 
         # 1. 初始化共享 Redis 连接（母机器人与所有子机器人复用同一连接池）
@@ -201,29 +249,20 @@ async def main():
                 t.cancel()
                 pending_tasks.append(t)
 
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+            logging.info(f"✅ {len(pending_tasks)} 个后台挂起任务已彻底交接并终止。")
+
+        try:
+            await bot_manager.close()
+        except Exception as exc:
+            logging.warning("⚠️ 关闭子机器人调度器异常: %s", exc)
+
         if master_bot is not None:
             try:
                 await master_bot.session.close()
             except Exception as exc:
                 logging.warning("⚠️ 关闭母机器人会话异常: %s", exc)
-
-        # 优雅关闭所有子机器人及其轮询任务
-        for tenant_id in list(bot_manager._running_bots.keys()):
-            sub_info = bot_manager._running_bots.get(tenant_id)
-            if not sub_info:
-                continue
-            sub_bot, sub_task, _sub_dp = sub_info
-            if sub_task and not sub_task.done():
-                sub_task.cancel()
-                pending_tasks.append(sub_task)
-            try:
-                await sub_bot.session.close()
-            except Exception:
-                pass
-
-        if pending_tasks:
-            await asyncio.gather(*pending_tasks, return_exceptions=True)
-            logging.info(f"✅ {len(pending_tasks)} 个后台挂起任务已彻底交接并终止。")
 
         try:
             from services.runtime_tasks import runtime_tasks
@@ -235,6 +274,12 @@ async def main():
             await netts_api.close_http_session()
         except Exception as http_err:
             logging.warning("⚠️ 关闭 Netts HTTP 会话异常: %s", http_err)
+
+        try:
+            from tron_scanner import close_scanner_http_session
+            await close_scanner_http_session()
+        except Exception as scan_http_err:
+            logging.warning("⚠️ 关闭扫块 HTTP 会话异常: %s", scan_http_err)
 
         if redis_client is not None:
             try:

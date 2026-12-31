@@ -1,10 +1,8 @@
 # routers/user.py
 
 import json
-import random
-import asyncio
 from decimal import Decimal
-from datetime import datetime, timedelta
+from datetime import timedelta
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
@@ -16,15 +14,13 @@ from aiogram.fsm.state import State, StatesGroup
 from filters.role import RoleFilter
 from netts_api import delegate_energy
 # 必须确保导入了 SaasOrder 和 SystemConfig
-from models import SystemConfig, Tenant, User, UserReceiveAddress, MicroDepositOrder, EnergyOrder, SaaSOrder
+from models import SystemConfig, Tenant, User, UserReceiveAddress, EnergyOrder, SaaSOrder
 # 导入您项目对应的模型与统一的主回复键盘构建器
 from config import SAAS_BOT_URL
 from keyboards.reply import build_user_main_keyboard
 from sqlalchemy import select, desc
-from tron_scanner import handle_balance_purchase
 from tron_utils import is_valid_tron_address
 import logging
-import re
 
 
 
@@ -1178,6 +1174,7 @@ def get_user_router() -> Router:
         from bot_manager import bot_manager
         from config import MASTER_BOT_TOKEN
         from models import AsyncSessionLocal
+        from utils.crypto import secret_manager
         from utils.time_utils import utc_now
         from utils.validators import validate_bot_token
 
@@ -1193,7 +1190,14 @@ def get_user_router() -> Router:
             await message.answer(err_fmt, parse_mode="HTML")
             return
 
-        exist_tenant = (await session.execute(select(Tenant).where(Tenant.bot_token == token))).scalars().first()
+        token_hashes = secret_manager.all_token_hashes(token)
+        exist_tenant = (
+            await session.execute(
+                select(Tenant).where(
+                    (Tenant.bot_token_hash.in_(token_hashes)) | (Tenant.bot_token == token)
+                )
+            )
+        ).scalars().first()
         if exist_tenant:
             await message.answer("❌ <b>绑定失败！</b>\n该机器人 Token 已经被绑定过，请去 @BotFather 重新生成一个全新的机器人 Token。", parse_mode="HTML")
             return
@@ -1216,9 +1220,18 @@ def get_user_router() -> Router:
         if not ok_online:
             return await message.answer(err_online)
 
+        stored_token = secret_manager.encrypt_secret(token)
+        token_hash = secret_manager.compute_token_hash(token)
+
         try:
             async with AsyncSessionLocal() as write_session:
-                dup_tenant = (await write_session.execute(select(Tenant).where(Tenant.bot_token == token))).scalars().first()
+                dup_tenant = (
+                    await write_session.execute(
+                        select(Tenant).where(
+                            (Tenant.bot_token_hash.in_(token_hashes)) | (Tenant.bot_token == token)
+                        )
+                    )
+                ).scalars().first()
                 if dup_tenant:
                     return await message.answer("❌ 该机器人 Token 刚刚已被绑定，请更换全新的 Token。")
 
@@ -1248,7 +1261,8 @@ def get_user_router() -> Router:
                 now = utc_now()
                 had_existing_tenant = tenant is not None
                 if tenant:
-                    tenant.bot_token = token
+                    tenant.bot_token = stored_token
+                    tenant.bot_token_hash = token_hash
                     tenant.is_active = True
                     if tenant.expire_time < now:
                         tenant.expire_time = now + timedelta(days=days)
@@ -1258,7 +1272,8 @@ def get_user_router() -> Router:
                     expire_time = now + timedelta(days=days)
                     tenant = Tenant(
                         owner_tg_id=tg_user.id,
-                        bot_token=token,
+                        bot_token=stored_token,
+                        bot_token_hash=token_hash,
                         expire_time=expire_time,
                         deposit_balance=Decimal("0.00"),
                         profit_balance=Decimal("0.00"),

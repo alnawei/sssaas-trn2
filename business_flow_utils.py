@@ -1,10 +1,11 @@
-from datetime import datetime, timedelta
+from datetime import timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
 
 from accounting_utils import mark_manual_review_success, mark_order_refunded, refund_user_balance
 from models import EnergyOrder, MicroDepositOrder, ProcessedTx, SaaSOrder, Tenant, User
+from utils.time_utils import utc_now
 
 
 async def apply_micro_deposit(session, tx_hash: str, amount: Decimal):
@@ -17,7 +18,7 @@ async def apply_micro_deposit(session, tx_hash: str, amount: Decimal):
         .where(
             MicroDepositOrder.expected_amount == amount,
             MicroDepositOrder.status == "PENDING",
-            MicroDepositOrder.expired_at > datetime.utcnow()
+            MicroDepositOrder.expired_at > utc_now(),
         )
         .order_by(MicroDepositOrder.created_at.asc())
         .with_for_update()
@@ -100,13 +101,13 @@ async def apply_saas_payment(session, tx_hash: str, amount: Decimal):
     if existing:
         return None
 
-    valid_time_limit = datetime.utcnow() - timedelta(minutes=10)
+    valid_time_limit = utc_now() - timedelta(minutes=10)
     order = await session.scalar(
         select(SaaSOrder)
         .where(
             SaaSOrder.status == "PENDING",
             SaaSOrder.price == amount,
-            SaaSOrder.created_at >= valid_time_limit
+            SaaSOrder.created_at >= valid_time_limit,
         )
         .order_by(SaaSOrder.created_at.asc())
         .with_for_update()
@@ -116,9 +117,10 @@ async def apply_saas_payment(session, tx_hash: str, amount: Decimal):
 
     int(str(order.days))
     order.status = "PAID"
+    order.tx_hash = tx_hash
     session.add(ProcessedTx(tx_hash=tx_hash))
     return order
 
 
 def expires_in(minutes: int = 10):
-    return datetime.utcnow() + timedelta(minutes=minutes)
+    return utc_now() + timedelta(minutes=minutes)

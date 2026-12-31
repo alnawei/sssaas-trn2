@@ -1,11 +1,10 @@
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import timedelta
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete
+from sqlalchemy import select, delete
 
-from models import Tenant, SystemConfig, ActivationCode
+from models import Tenant, ActivationCode
 from models import AsyncSessionLocal
 from bot_manager import bot_manager
 
@@ -63,6 +62,21 @@ async def cleanup_expired_unused_codes():
             logging.info("✨ 暂无超过 10 天未使用的激活码。")
 
 
+async def run_daily_financial_rollup_job():
+    """每日低峰期执行 Exactly-Once 财务日报汇总与超期防重记录清理（修复 F-17、F-35）"""
+    from services.cleanup_task import purge_processed_tx_history, rollup_and_prune_financial_details
+
+    logging.info("📊 启动每日低峰财务日报汇总与历史归档清理任务...")
+    try:
+        async with AsyncSessionLocal() as session:
+            now = utc_now()
+            stats = await rollup_and_prune_financial_details(session, now=now)
+            purged_txs = await purge_processed_tx_history(session, now=now)
+        logging.info("✅ 每日财务日报汇总完成: %s | 清理历史 ProcessedTx=%d", stats, purged_txs)
+    except Exception as exc:
+        logging.error("❌ 每日财务日报汇总任务异常: %s", exc, exc_info=True)
+
+
 _scheduler: AsyncIOScheduler | None = None
 
 
@@ -73,16 +87,19 @@ def start_scheduler():
         return _scheduler
 
     scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
-    
-    # 每天凌晨 03:00 执行僵尸租户清理
+
+    # 每天凌晨 03:00 执行到期/封禁租户下线清理
     scheduler.add_job(cleanup_zombie_tenants, trigger='cron', hour=3, minute=0, id='cleanup_zombie_tenants', replace_existing=True)
-    
-    # 【新增】每天凌晨 03:30 执行废弃激活码清理
+
+    # 每天凌晨 03:30 执行废弃激活码清理
     scheduler.add_job(cleanup_expired_unused_codes, trigger='cron', hour=3, minute=30, id='cleanup_expired_unused_codes', replace_existing=True)
-    
+
+    # 每天凌晨 04:00 执行财务日报汇总与历史防重记录清理
+    scheduler.add_job(run_daily_financial_rollup_job, trigger='cron', hour=4, minute=0, id='daily_financial_rollup', replace_existing=True)
+
     scheduler.start()
     _scheduler = scheduler
-    logging.info("⏰ APScheduler 定时任务引擎已启动。包含：[僵尸租户清理]、[废弃卡密销毁]")
+    logging.info("⏰ APScheduler 定时任务引擎已启动。包含：[僵尸租户清理]、[废弃卡密销毁]、[每日财务日报汇总]")
     return scheduler
 
 

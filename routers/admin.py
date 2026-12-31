@@ -3,7 +3,6 @@ import json
 import logging
 import secrets
 import string
-from datetime import datetime, date
 from decimal import Decimal
 from aiogram import Router, F
 from aiogram.exceptions import TelegramRetryAfter
@@ -16,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, func
 from filters.role import RoleFilter
 from keyboards.reply import build_admin_keyboard
-from models import WithdrawOrder, Tenant, User, EnergyOrder, MicroDepositOrder, SystemConfig, ActivationCode, TronApiNode, SaaSOrder
+from models import WithdrawOrder, Tenant, User, EnergyOrder, MicroDepositOrder, SystemConfig, ActivationCode, TronApiNode
 from utils.validators import (
     escape_html,
     format_amount,
@@ -113,14 +112,34 @@ async def admin_start(message: Message, state: FSMContext):
 
 @admin_router.message(StateFilter("*"), F.text == "📊 平台核心数据总览 (大盘看板)")
 async def admin_menu_overview(message: Message, session: AsyncSession, state: FSMContext):
+    from utils.time_utils import shanghai_day_utc_bounds, shanghai_now
+
     await state.clear()
-    today_start = datetime.combine(date.today(), datetime.min.time())
+    day_start_utc, day_end_utc = shanghai_day_utc_bounds()
+    now_shanghai = shanghai_now()
 
     active_tenants = await session.scalar(select(func.count(Tenant.id)).where(Tenant.is_active == True)) or 0
     total_users = await session.scalar(select(func.count(User.id))) or 0
-    today_orders_count = await session.scalar(select(func.count(EnergyOrder.id)).where(EnergyOrder.created_at >= today_start, EnergyOrder.status == 'SUCCESS')) or 0
-    today_deposit_trx = await session.scalar(select(func.sum(MicroDepositOrder.expected_amount)).where(MicroDepositOrder.created_at >= today_start, MicroDepositOrder.status == 'SUCCESS')) or Decimal('0.00')
-    today_total_tx_count = await session.scalar(select(func.count(EnergyOrder.id)).where(EnergyOrder.created_at >= today_start)) or 0
+    today_orders_count = await session.scalar(
+        select(func.count(EnergyOrder.id)).where(
+            EnergyOrder.created_at >= day_start_utc,
+            EnergyOrder.created_at < day_end_utc,
+            EnergyOrder.status == 'SUCCESS',
+        )
+    ) or 0
+    today_deposit_trx = await session.scalar(
+        select(func.sum(MicroDepositOrder.expected_amount)).where(
+            MicroDepositOrder.created_at >= day_start_utc,
+            MicroDepositOrder.created_at < day_end_utc,
+            MicroDepositOrder.status == 'SUCCESS',
+        )
+    ) or Decimal('0.00')
+    today_total_tx_count = await session.scalar(
+        select(func.count(EnergyOrder.id)).where(
+            EnergyOrder.created_at >= day_start_utc,
+            EnergyOrder.created_at < day_end_utc,
+        )
+    ) or 0
 
     text = (
         "📊 <b>SaaS 平台核心数据总览</b>\n"
@@ -131,7 +150,7 @@ async def admin_menu_overview(message: Message, session: AsyncSession, state: FS
         "━━━━━━━━━━━━━━━━━━\n"
         f"👥 <b>当前存活租户数</b>：{active_tenants} 位代理\n"
         f"👤 <b>当前散客总数</b>：{total_users} 人\n\n"
-        f"<i>🕒 统计时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</i>"
+        f"<i>🕒 统计口径: 北京时间自然日 ({now_shanghai.strftime('%Y-%m-%d %H:%M:%S CST')})</i>"
     )
     await message.answer(text, parse_mode="HTML")
 
@@ -199,6 +218,8 @@ async def admin_menu_pricing(message: Message, session: AsyncSession, state: FSM
 
 @admin_router.message(StateFilter("*"), F.text == "⚙️ 全局设置")
 async def admin_menu_settings(message: Message, session: AsyncSession, state: FSMContext):
+    from utils.crypto import TokenDecryptionError, secret_manager
+
     await state.clear()
     config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
 
@@ -211,8 +232,11 @@ async def admin_menu_settings(message: Message, session: AsyncSession, state: FS
     api_count = len(active_nodes)
     first_key_masked = "暂无节点"
     if api_count > 0:
-        fk = active_nodes[0].api_key or ""
-        first_key_masked = f"{fk[:6]}****{fk[-4:]}" if len(fk) > 10 else "****"
+        try:
+            fk = secret_manager.decrypt_secret(active_nodes[0].api_key)
+            first_key_masked = secret_manager.mask_secret(fk)
+        except TokenDecryptionError:
+            first_key_masked = "<解密失败>"
 
     text = (
         "⚙️ <b>系统全局设置中心</b>\n\n"
@@ -430,7 +454,7 @@ async def render_clone_packages_panel(target, session: AsyncSession):
     for day in sorted_days:
         kb.row(
             InlineKeyboardButton(text=f"✏️ 修改 {day}天", callback_data=f"admin_pkg_edit:{day}"),
-            InlineKeyboardButton(text=f"🗑 删除", callback_data=f"admin_pkg_del:{day}")
+            InlineKeyboardButton(text="🗑 删除", callback_data=f"admin_pkg_del:{day}")
         )
     kb.row(InlineKeyboardButton(text="➕ 添加套餐", callback_data="admin_pkg_add"))
     kb.row(InlineKeyboardButton(text="🔄 切换购买状态", callback_data="admin_pkg_toggle"))
@@ -1204,6 +1228,8 @@ async def save_welcome_msg(message: Message, state: FSMContext, session: AsyncSe
 # =====================================================================
 
 async def render_api_node_panel(target, session: AsyncSession):
+    from utils.crypto import TokenDecryptionError, secret_manager
+
     stmt = select(TronApiNode).order_by(TronApiNode.id)
     nodes = (await session.execute(stmt)).scalars().all()
 
@@ -1213,8 +1239,11 @@ async def render_api_node_panel(target, session: AsyncSession):
         text += "<i>⚠️ 当前暂无可用节点，请尽快追加！</i>\n"
     else:
         for idx, node in enumerate(nodes):
-            key = node.api_key or ""
-            masked_key = f"{key[:6]}****{key[-4:]}" if len(key) > 10 else "****"
+            try:
+                plain_key = secret_manager.decrypt_secret(node.api_key)
+                masked_key = secret_manager.mask_secret(plain_key)
+            except TokenDecryptionError:
+                masked_key = "<解密失败>"
             cooldown = getattr(node, "cooldown_until", None)
             if not node.is_active:
                 status = "🔴 已停用"
@@ -1260,6 +1289,8 @@ async def add_api_start(call: CallbackQuery, state: FSMContext):
 
 @admin_router.message(AdminConfigFSM.wait_api_nodes)
 async def save_api_add(message: Message, state: FSMContext, session: AsyncSession):
+    from utils.crypto import TokenDecryptionError, secret_manager
+
     if not message.text:
         return await message.answer("❌ 请发送纯文本 API Key，或发送 /cancel 取消。")
     raw_input = message.text.strip()
@@ -1280,17 +1311,22 @@ async def save_api_add(message: Message, state: FSMContext, session: AsyncSessio
         return await message.answer("❌ API Key 格式无效（不能为空、不能包含空格且不超过 128 字符），请重新输入：")
 
     try:
-        existing_node = await session.scalar(select(TronApiNode).where(TronApiNode.api_key == new_key))
-        if existing_node:
-            await message.answer("⚠️ 该 API Key 已存在于节点池中，请勿重复添加！")
-            await state.clear()
-            return await render_api_node_panel(message, session)
+        all_nodes = (await session.scalars(select(TronApiNode))).all()
+        for existing in all_nodes:
+            try:
+                if secret_manager.decrypt_secret(existing.api_key) == new_key:
+                    await message.answer("⚠️ 该 API Key 已存在于节点池中，请勿重复添加！")
+                    await state.clear()
+                    return await render_api_node_panel(message, session)
+            except TokenDecryptionError:
+                continue
 
-        new_node = TronApiNode(api_key=new_key, rpc_url=rpc_url, is_active=True, fail_count=0)
+        encrypted_key = secret_manager.encrypt_secret(new_key)
+        new_node = TronApiNode(api_key=encrypted_key, rpc_url=rpc_url, is_active=True, fail_count=0)
         session.add(new_node)
         await session.commit()
 
-        await message.answer("✅ 新节点追加成功，扫块引擎将立即生效！")
+        await message.answer("✅ 新节点追加成功（已安全加密落盘），扫块引擎将立即生效！")
         await state.clear()
         await render_api_node_panel(message, session)
     except Exception as e:
@@ -1580,7 +1616,12 @@ async def handle_withdraw_action(call: CallbackQuery, session: AsyncSession):
     order_id = int(parts[2])
 
     try:
-        res = await process_withdraw_decision_atomic(session, order_id=order_id, action=action)
+        res = await process_withdraw_decision_atomic(
+            session,
+            order_id=order_id,
+            action=action,
+            operator_id=call.from_user.id,
+        )
         if not res.get("ok"):
             await session.rollback()
             return await call.answer(res.get("error", "❌ 处理失败。"), show_alert=True)
@@ -1631,7 +1672,7 @@ async def handle_withdraw_action(call: CallbackQuery, session: AsyncSession):
             pass
 
     await call.answer()
-    
+
 
 # ----------------- 🧾 发货人工确认大厅 -----------------
 @admin_router.callback_query(F.data == "admin_fin_manual_review")
@@ -1690,7 +1731,12 @@ async def handle_energy_review_action(call: CallbackQuery, session: AsyncSession
         return await call.answer("订单编号非法。", show_alert=True)
 
     try:
-        result = await resolve_manual_review_order(session, order_id=order_id, action=action)
+        result = await resolve_manual_review_order(
+            session,
+            order_id=order_id,
+            action=action,
+            operator_id=call.from_user.id,
+        )
         if not result.get("ok"):
             await session.rollback()
             return await call.answer(result.get("error", "处理失败。"), show_alert=True)
@@ -1893,6 +1939,8 @@ async def process_adjust_type(call: CallbackQuery, state: FSMContext):
 
 @admin_router.message(AdminConfigFSM.wait_adjust_amount)
 async def process_adjust_amount(message: Message, state: FSMContext, session: AsyncSession):
+    from utils.audit import record_balance_audit
+
     if not message.text:
         return await message.answer("❌ 金额格式错误！请输入大于 0 的有效数字，或发送 /cancel 取消：")
     if message.text.strip().lower() == "/cancel":
@@ -1908,19 +1956,56 @@ async def process_adjust_amount(message: Message, state: FSMContext, session: As
     adj_type = data.get("adjust_type")
 
     try:
+        # 行锁锁定租户行并同事务写入不可篡改账变审计流水 (F-29 / M-05)
+        tenant = await session.scalar(
+            select(Tenant)
+            .where(Tenant.owner_tg_id == tg_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if not tenant:
+            await session.rollback()
+            await message.answer("❌ 调账失败：租户不存在！")
+            await state.clear()
+            return
+
+        before = Decimal(str(tenant.deposit_balance or 0))
         if adj_type == "add":
-            stmt = update(Tenant).where(Tenant.owner_tg_id == tg_id).values(deposit_balance=Tenant.deposit_balance + amount)
+            delta = amount
+            after = before + amount
+            stmt = update(Tenant).where(Tenant.id == tenant.id).values(deposit_balance=Tenant.deposit_balance + amount)
             change_text = f"+{format_amount(amount)}"
         else:
-            stmt = update(Tenant).where(Tenant.owner_tg_id == tg_id, Tenant.deposit_balance >= amount).values(deposit_balance=Tenant.deposit_balance - amount)
+            if before < amount:
+                await session.rollback()
+                await message.answer("❌ 调账失败：租户本金余额不足以完成扣款！")
+                await state.clear()
+                return
+            delta = -amount
+            after = before - amount
+            stmt = update(Tenant).where(Tenant.id == tenant.id, Tenant.deposit_balance >= amount).values(deposit_balance=Tenant.deposit_balance - amount)
             change_text = f"-{format_amount(amount)}"
 
         result = await session.execute(stmt)
         if result.rowcount == 0:
+            await session.rollback()
             await message.answer("❌ 调账失败：租户不存在或本金余额不足以完成扣款！")
             await state.clear()
             return
 
+        record_balance_audit(
+            session,
+            operator_type="admin",
+            operator_id=message.from_user.id if message.from_user else None,
+            tenant_id=tenant.id,
+            account_type="TENANT_DEPOSIT",
+            delta_amount=delta,
+            balance_before=before,
+            balance_after=after,
+            ref_order_type="MANUAL_ADJUST",
+            ref_order_id=None,
+            reason=f"超管手工调账 ({change_text} TRX)",
+        )
         await session.commit()
         await state.clear()
 
@@ -1988,11 +2073,13 @@ async def manual_sync_netts_price(call: CallbackQuery, session: AsyncSession, st
     except Exception as e:
         logging.error("❌ [Admin] 手动同步 Netts 底价异常: %s", e, exc_info=True)
         await call.answer("❌ 同步异常，请查看后台日志。", show_alert=True)
-        
+
+
 # ----------------- 🚫 租户封禁/解封步骤 2：按回调显式 tenant_id 原子流转 (修复 F-24) -----------------
 @admin_router.callback_query(F.data.startswith("admin_exec_ban:"))
 async def process_ban_confirmation(call: CallbackQuery, state: FSMContext, session: AsyncSession):
     from bot_manager import bot_manager
+    from utils.crypto import TokenDecryptionError, secret_manager
     from utils.time_utils import utc_now
 
     parts = call.data.split(":")
@@ -2052,7 +2139,12 @@ async def process_ban_confirmation(call: CallbackQuery, state: FSMContext, sessi
             bot_token_to_mount = tenant.bot_token
             await session.commit()
             if should_mount and bot_token_to_mount:
-                await bot_manager.mount_bot(tenant_id, bot_token_to_mount)
+                try:
+                    plain_tok = secret_manager.decrypt_secret(bot_token_to_mount)
+                    if plain_tok:
+                        await bot_manager.mount_bot(tenant_id, plain_tok)
+                except TokenDecryptionError as dec_err:
+                    logging.critical("🚨 [Admin] 解封租户 #%s 时 Token 解密失败: %s", tenant_id, dec_err)
             msg_result = (
                 f"🟢 <b>解除封禁成功！</b>\n\n"
                 f"租户 <code>{owner_tg_id}</code> (系统ID: {tenant_id}) 限制已解除"

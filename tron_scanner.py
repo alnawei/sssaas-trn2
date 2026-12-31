@@ -27,7 +27,7 @@ from models import (
     User,
     engine as default_engine,
 )
-from netts_api import delegate_energy, fire_netts_silent
+from netts_api import delegate_energy
 from services.instance_lock import MySQLNamedLock, SCANNER_LEADER_LOCK
 from services.runtime_tasks import runtime_tasks
 from utils.time_utils import utc_now
@@ -352,50 +352,8 @@ def hex_to_base58(hex_addr: str) -> str:
         return hex_addr
 
 
-async def send_tg_message(user_id: int, text: str):
-    url = f"https://api.telegram.org/bot{MASTER_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": user_id, "text": text, "parse_mode": "HTML"}
-    try:
-        client = await _get_scanner_http_session()
-        async with client.post(url, json=payload, timeout=5) as resp:
-            await resp.read()
-    except Exception as e:
-        logging.error(f"推送TG消息失败: {e}")
-
-
 # ==================== 2. 外部业务发货接口 ====================
-
-async def handle_balance_purchase(user_id: int, address: str, amount_type: str, cost: Decimal, order_id: int, tenant_id: int, tenant_profit: Decimal):
-    amount = 65000 if "65K" in amount_type else 131000
-
-    async with AsyncSessionLocal() as session:
-        success = await fire_netts_silent(address, amount)
-
-        if success:
-            logging.info(f"✅ [余额购买] Netts 真实发货成功: {address}")
-            await session.execute(
-                update(EnergyOrder).where(EnergyOrder.id == order_id).values(status='SUCCESS')
-            )
-            if tenant_profit > 0:
-                await session.execute(
-                    update(Tenant).where(Tenant.id == tenant_id).values(profit_balance=Tenant.profit_balance + tenant_profit)
-                )
-            await session.commit()
-            await send_tg_message(user_id, f"✅ <b>能量派发成功！</b>\n\n🎯 目标地址：<code>{address}</code>\n⚡ 额度已就绪，请尽情转账！")
-
-        else:
-            logging.error(f"❌ [余额购买] Netts 发货失败，执行原子级退款回滚: {address}")
-            await session.execute(
-                update(EnergyOrder).where(EnergyOrder.id == order_id).values(status='FAILED_REFUNDED')
-            )
-            stmt = update(User).where(User.tg_user_id == user_id).values(
-                balance=User.balance + cost,
-                total_spent_trx=User.total_spent_trx - cost,
-                total_orders=User.total_orders - 1
-            )
-            await session.execute(stmt)
-            await session.commit()
-            await send_tg_message(user_id, "❌ <b>能量派发失败</b>\n\n上游网络波动或库存不足，派发中断。<b>扣除的 TRX 已全额安全退回至您的账户</b>，请稍后重试！")
+# (原已废弃的 send_tg_message 与 handle_balance_purchase 死代码已在 Batch 7 清理，余额购能统一走 services/energy_service.py)
 
 
 async def _notify_super_admin(bot, text: str) -> None:
@@ -650,10 +608,19 @@ async def fetch_tron_paginated(
     active_client = client if client is not None else await _get_scanner_http_session()
     last_error = "all_nodes_failed"
 
+    from utils.crypto import TokenDecryptionError, secret_manager
     from utils.validators import validate_rpc_url
 
     for node in nodes:
-        current_key = node.api_key
+        raw_key = node.api_key
+        current_key = None
+        if raw_key:
+            try:
+                current_key = secret_manager.decrypt_secret(raw_key)
+            except TokenDecryptionError as dec_err:
+                logging.error("🚨 [TronScanner] 节点 #%s API Key 解密失败，已隔离跳过: %s", node.id, dec_err)
+                last_error = f"decrypt_failed_node_{node.id}"
+                continue
         raw_rpc_url = node.rpc_url.rstrip("/") if node.rpc_url else "https://api.trongrid.io"
         ok_rpc, rpc_err, base_url = validate_rpc_url(raw_rpc_url)
         if not ok_rpc or not base_url:
@@ -1356,13 +1323,19 @@ async def process_usdt_transfer_atomic(
     if post_commit is not None:
         order_id, order_type, tg_id_int, paid_days, amount_usdt, txid, exp_dt, mount_info = post_commit
 
-        # 若租户此前停机且已满足挂载条件，尝试热挂载子机器人（NEW-06）
+        # 若租户此前停机且已满足挂载条件，先解密 Token 再尝试热挂载子机器人（NEW-06、F-23）
         if mount_info is not None:
             try:
                 from bot_manager import bot_manager
-                tid, tok = mount_info
+                from utils.crypto import TokenDecryptionError, secret_manager
+
+                tid, stored_tok = mount_info
                 if tid not in bot_manager._running_bots:
-                    await bot_manager.mount_bot(tid, tok)
+                    plain_tok = secret_manager.decrypt_secret(stored_tok)
+                    if plain_tok:
+                        await bot_manager.mount_bot(tid, plain_tok)
+            except TokenDecryptionError as dec_err:
+                logging.critical("🚨 [Scanner] 租户续费后热挂载失败：Bot Token 解密异常: %s", dec_err)
             except Exception as mount_err:
                 logging.warning("⚠️ [Scanner] 续费/开通后热挂载子机器人失败: %s", mount_err)
 

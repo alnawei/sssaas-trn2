@@ -1,62 +1,43 @@
 # db_cleanup.py
+"""
+独立运维防重放历史清理脚本（修复 F-35）：
+不再维护重复的删除实现，统一委托复用 services.cleanup_task.purge_processed_tx_history。
+"""
+
 import asyncio
 import logging
-from datetime import datetime, timedelta
-from sqlalchemy import delete, select
 
-# 导入项目中现成的异步引擎和会话池、以及防重放模型
-from models import engine, AsyncSessionLocal, ProcessedTx
+from models import AsyncSessionLocal, engine
+from services.cleanup_task import PROCESSED_TX_RETENTION_DAYS, purge_processed_tx_history
+from utils.crypto import install_sensitive_log_filter
+from utils.time_utils import utc_now
 
-# 配置独立的标准输出日志
 logging.basicConfig(
-    level=logging.INFO, 
-    format='%(asctime)s - %(levelname)s - %(message)s'
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
 )
-
-PROCESSED_TX_RETENTION_DAYS = 10
-BATCH_SIZE = 1000
+install_sensitive_log_filter()
 
 
-async def cleanup_historical_txs():
-    """独立运维任务：分批抹除超出保留期的防重放哈希记录"""
-    logging.info("🧹 [运维清理] 正在连接数据库，准备执行防重放历史数据清理...")
-    
+async def cleanup_historical_txs() -> int:
+    """独立运维任务：委托统一服务分批抹除超出保留期的防重放哈希记录。"""
+    logging.info("🧹 [运维清理] 正在执行统一防重放历史数据清理（保留期 %d 天）...", PROCESSED_TX_RETENTION_DAYS)
+    deleted_count = 0
     try:
         async with AsyncSessionLocal() as session:
-            threshold_time = datetime.utcnow() - timedelta(days=PROCESSED_TX_RETENTION_DAYS)
-            
-            logging.info(f"🔍 [运维清理] 正在检索 created_at < {threshold_time.strftime('%Y-%m-%d %H:%M:%S')} (UTC) 的记录...")
-
-            deleted_count = 0
-            while True:
-                ids_stmt = (
-                    select(ProcessedTx.tx_hash)
-                    .where(ProcessedTx.created_at < threshold_time)
-                    .limit(BATCH_SIZE)
-                )
-                stale_hashes = (await session.execute(ids_stmt)).scalars().all()
-                if not stale_hashes:
-                    break
-
-                result = await session.execute(
-                    delete(ProcessedTx).where(ProcessedTx.tx_hash.in_(stale_hashes))
-                )
-                await session.commit()
-                deleted_count += result.rowcount or 0
-                await asyncio.sleep(0.1)
-
-            if deleted_count > 0:
-                logging.info(f"✅ [运维清理] 瘦身成功！物理删除了 {deleted_count} 条 {PROCESSED_TX_RETENTION_DAYS} 天前的历史交易记录。")
-            else:
-                logging.info(f"✨ [运维清理] 数据库很干净，没有需要清理的 {PROCESSED_TX_RETENTION_DAYS} 天前历史记录。")
-                
+            deleted_count = await purge_processed_tx_history(session, now=utc_now())
+        if deleted_count > 0:
+            logging.info("✅ [运维清理] 瘦身成功！物理删除了 %d 条历史交易防重记录。", deleted_count)
+        else:
+            logging.info("✨ [运维清理] 数据库很干净，没有需要清理的超期防重记录。")
     except Exception as e:
-        logging.error(f"❌ [运维清理] 数据库清理任务发生严重异常: {e}", exc_info=True)
+        logging.error("❌ [运维清理] 数据库清理任务发生严重异常: %s", e, exc_info=True)
+        raise
     finally:
-        # 作为独立脚本，执行完毕后必须优雅释放底层引擎连接池
         await engine.dispose()
         logging.info("💤 [运维清理] 数据库连接池已释放，进程安全退出。")
+    return deleted_count
+
 
 if __name__ == "__main__":
-    # 启动独立事件循环执行任务
     asyncio.run(cleanup_historical_txs())

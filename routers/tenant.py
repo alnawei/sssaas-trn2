@@ -1,7 +1,7 @@
 # routers/tenant.py
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
@@ -15,7 +15,7 @@ from filters.role import RoleFilter
 from keyboards.reply import build_tenant_keyboard
 from bot_manager import bot_manager
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from models import Tenant, WithdrawOrder, SystemConfig, ActivationCode, EnergyOrder, SaaSOrder, MicroDepositOrder, User
+from models import Tenant, WithdrawOrder, SystemConfig, ActivationCode, EnergyOrder
 from tron_utils import is_valid_tron_address
 from utils.validators import format_amount, parse_money, validate_bot_token
 
@@ -134,10 +134,7 @@ async def cb_tenant_recharge(call: CallbackQuery, current_tenant: Tenant, sessio
     await call.answer()
     await state.clear()  # 确保清理之前的闲杂状态
     
-    # VIP 存活校验
-    now = datetime.utcnow()
-    is_active_vip = current_tenant.has_special_energy_right and current_tenant.expire_time > now
-    if not is_active_vip:
+    if not _tenant_has_active_vip(current_tenant):
         return await call.message.answer("⚠️ 您当前未开通特价能量功能或特权已过期，无法使用该充值通道。")
 
     text = (
@@ -400,11 +397,19 @@ class TenantSettingsFSM(StatesGroup):
 # 1. 拦截底部键盘的【⚙️机器设置】 (注意：文字必须和底部物理键盘严格对应)
 @tenant_router.message(StateFilter('*'), F.text == "⚙️ 机器设置")
 async def tenant_bot_settings(message: Message, current_tenant: Tenant, state: FSMContext):
+    from utils.crypto import TokenDecryptionError, secret_manager
+
     await state.clear()
-    
-    masked_token = f"{current_tenant.bot_token[:10]}...{current_tenant.bot_token[-5:]}" if current_tenant.bot_token else "未设置"
+    if current_tenant.bot_token:
+        try:
+            plain_tok = secret_manager.decrypt_secret(current_tenant.bot_token)
+            masked_token = secret_manager.mask_secret(plain_tok)
+        except TokenDecryptionError:
+            masked_token = "<解密异常，请重新更换 Token>"
+    else:
+        masked_token = "未设置"
     withdraw_addr = current_tenant.withdraw_address if current_tenant.withdraw_address else "未设置"
-    
+
     text = (
         "⚙️ <b>子机器人参数与核心设置</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -413,12 +418,12 @@ async def tenant_bot_settings(message: Message, current_tenant: Tenant, state: F
         "━━━━━━━━━━━━━━━━━━\n"
         "👇 请选择您要配置的项目："
     )
-    
+
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💳 设置/修改提现地址", callback_data="tenant_set_withdraw_addr")],
         [InlineKeyboardButton(text="🔄 更换专属机器人 Token", callback_data="tenant_change_bot_token")]
     ])
-    
+
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
@@ -427,7 +432,7 @@ async def tenant_bot_settings(message: Message, current_tenant: Tenant, state: F
 async def trigger_set_withdraw_addr(call: CallbackQuery, state: FSMContext):
     await call.answer()
     await state.set_state(TenantSettingsFSM.wait_withdraw_address)
-    
+
     text = (
         "✏️ 请输入您的波场 TRX 提现地址\n"
         "⚠️ <i>必须是以大写 T 开头的 34 位有效波场地址！</i>\n"
@@ -484,9 +489,10 @@ async def trigger_change_bot_token(call: CallbackQuery, state: FSMContext):
 
 @tenant_router.message(TenantSettingsFSM.wait_bot_token)
 async def process_change_bot_token(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
-    """零断服热换绑 Bot Token：先格式与在线 get_me() 校验，再落库热切，失败自动回滚 (修复 F-18、F-22)"""
+    """零断服热换绑 Bot Token：先格式与在线 get_me() 校验，加密落库热切，失败自动回滚 (修复 F-18、F-22、F-23)"""
     from config import MASTER_BOT_TOKEN
     from models import AsyncSessionLocal
+    from utils.crypto import TokenDecryptionError, secret_manager
 
     if not message.text:
         return await message.answer("❌ 请发送纯文本格式的 BotFather Token，或发送 /cancel 取消。")
@@ -498,14 +504,20 @@ async def process_change_bot_token(message: Message, current_tenant: Tenant, ses
     if not ok_fmt or not new_token:
         return await message.answer(err_fmt, parse_mode="HTML")
 
-    existing = await session.scalar(select(Tenant).where(Tenant.bot_token == new_token, Tenant.id != current_tenant.id))
+    token_hashes = secret_manager.all_token_hashes(new_token)
+    existing = await session.scalar(
+        select(Tenant).where(
+            ((Tenant.bot_token_hash.in_(token_hashes)) | (Tenant.bot_token == new_token)),
+            Tenant.id != current_tenant.id,
+        )
+    )
     if existing:
         return await message.answer("❌ 该 Token 已被其他机器人使用，请重新获取全新的 Token！")
 
-    old_token = current_tenant.bot_token
+    old_stored_token = current_tenant.bot_token
+    old_token_hash = getattr(current_tenant, "bot_token_hash", None)
     tenant_id = current_tenant.id
 
-    # 先释放数据库连接再执行外部 Telegram get_me 校验，避免慢 I/O 占用连接池 (F-18)
     try:
         await session.close()
     except Exception:
@@ -520,14 +532,24 @@ async def process_change_bot_token(message: Message, current_tenant: Tenant, ses
             await message.answer(err_online)
         return
 
+    stored_new_token = secret_manager.encrypt_secret(new_token)
+    new_token_hash = secret_manager.compute_token_hash(new_token)
+
     try:
         async with AsyncSessionLocal() as write_session:
-            dup = await write_session.scalar(select(Tenant).where(Tenant.bot_token == new_token, Tenant.id != tenant_id))
+            dup = await write_session.scalar(
+                select(Tenant).where(
+                    ((Tenant.bot_token_hash.in_(token_hashes)) | (Tenant.bot_token == new_token)),
+                    Tenant.id != tenant_id,
+                )
+            )
             if dup:
                 await wait_msg.edit_text("❌ 该 Token 刚刚已被其他账号绑定，请重新获取新 Token。")
                 return
             await write_session.execute(
-                update(Tenant).where(Tenant.id == tenant_id).values(bot_token=new_token)
+                update(Tenant)
+                .where(Tenant.id == tenant_id)
+                .values(bot_token=stored_new_token, bot_token_hash=new_token_hash)
             )
             await write_session.commit()
     except Exception as e:
@@ -539,7 +561,8 @@ async def process_change_bot_token(message: Message, current_tenant: Tenant, ses
     is_success = await bot_manager.mount_bot(tenant_id, new_token)
 
     if is_success:
-        current_tenant.bot_token = new_token
+        current_tenant.bot_token = stored_new_token
+        current_tenant.bot_token_hash = new_token_hash
         await state.clear()
         bot_label = f"@{username}" if username else "新机器人"
         await wait_msg.edit_text(
@@ -547,15 +570,21 @@ async def process_change_bot_token(message: Message, current_tenant: Tenant, ses
             parse_mode="HTML",
         )
     else:
-        # 挂载意外失败时自动回退旧 Token 并尝试恢复原机器人，最大限度避免断服
         try:
             async with AsyncSessionLocal() as rollback_session:
                 await rollback_session.execute(
-                    update(Tenant).where(Tenant.id == tenant_id).values(bot_token=old_token)
+                    update(Tenant)
+                    .where(Tenant.id == tenant_id)
+                    .values(bot_token=old_stored_token, bot_token_hash=old_token_hash)
                 )
                 await rollback_session.commit()
-            if old_token:
-                await bot_manager.mount_bot(tenant_id, old_token)
+            if old_stored_token:
+                try:
+                    plain_old = secret_manager.decrypt_secret(old_stored_token)
+                    if plain_old:
+                        await bot_manager.mount_bot(tenant_id, plain_old)
+                except TokenDecryptionError:
+                    logging.error("🚨 [Tenant] 换绑回滚时旧 Token 无法解密 (tenant #%s)", tenant_id)
         except Exception as rb_err:
             logging.error("🚨 [Tenant] 换绑失败后回滚旧 Token 异常 (tenant #%s): %s", tenant_id, rb_err)
         await state.clear()
@@ -793,7 +822,8 @@ async def tenant_renew_bot_handler(message: Message, current_tenant: Tenant, ses
     if not is_open:
         return await message.answer("⚠️ <b>抱歉，目前系统暂停机器续费服务。</b>\n请稍后重试或联系母平台客服咨询。", parse_mode="HTML")
 
-    now = datetime.utcnow()
+    from utils.time_utils import utc_now
+    now = utc_now()
     expire_time = current_tenant.expire_time
     remaining_days = (expire_time - now).days if expire_time > now else 0
 
@@ -998,7 +1028,8 @@ async def tenant_special_feature_handler(message: Message, current_tenant: Tenan
     if not sorted_spec:
         return await message.answer("⚠️ <b>当前暂无可用的特价插件套餐数据，请联系母平台客服。</b>", parse_mode="HTML")
 
-    now = datetime.utcnow()
+    from utils.time_utils import utc_now
+    now = utc_now()
     expire_time = getattr(current_tenant, "special_expire_time", None)
     if expire_time and expire_time > now:
         remaining_days = (expire_time - now).days

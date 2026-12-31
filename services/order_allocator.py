@@ -7,7 +7,7 @@ from typing import Optional
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from models import ActivationCode, MicroDepositOrder, SaaSOrder, SystemConfig, Tenant, User, WithdrawOrder
+from models import ActivationCode, MicroDepositOrder, SaaSOrder, SystemConfig, Tenant, WithdrawOrder
 from models import engine as default_engine
 from services.instance_lock import pinned_mysql_lock
 from utils.time_utils import utc_now
@@ -301,15 +301,26 @@ async def redeem_activation_code_atomic(
     bot_token_hash: Optional[str] = None,
 ) -> dict:
     """
-    原子核销激活码并创建租户（修复 F-09 并发重复激活）：
+    原子核销激活码并创建租户（修复 F-09 并发重复激活 & F-23 加密落盘与独立 HMAC 去重）：
     - 使用 FOR UPDATE 行锁 + 条件 UPDATE WHERE is_used = False 双重保障单次核销
-    - 支持 Batch 5 special_expire_time 字段与 Batch 7 bot_token_hash 字段
+    - 支持 Batch 5 special_expire_time 字段与 Batch 7 加密 bot_token + bot_token_hash 字段
     """
+    from utils.crypto import secret_manager
+
     existing_tenant = await session.scalar(
         select(Tenant).where(Tenant.owner_tg_id == tg_user_id).with_for_update()
     )
     if existing_tenant:
         return {"ok": False, "reason": "already_tenant", "error": "⚠️ 您当前已经是代理，无需重复激活！"}
+
+    candidate_hashes = secret_manager.all_token_hashes(bot_token)
+    dup_token_tenant = await session.scalar(
+        select(Tenant).where(
+            (Tenant.bot_token_hash.in_(candidate_hashes)) | (Tenant.bot_token == bot_token)
+        )
+    )
+    if dup_token_tenant:
+        return {"ok": False, "reason": "token_in_use", "error": "❌ 该 Bot Token 已被其他账号绑定，请更换全新 Token。"}
 
     code_obj = await session.scalar(
         select(ActivationCode)
@@ -333,18 +344,19 @@ async def redeem_activation_code_atomic(
     includes_special = bool(code_obj.includes_special_energy)
     expire_date = now + timedelta(days=duration_days)
 
+    stored_token = secret_manager.encrypt_secret(bot_token)
+    computed_hash = bot_token_hash or secret_manager.compute_token_hash(bot_token)
+
     tenant_kwargs = dict(
         owner_tg_id=tg_user_id,
-        bot_token=bot_token,
+        bot_token=stored_token,
+        bot_token_hash=computed_hash,
         is_active=True,
         expire_time=expire_date,
         last_active_time=now,
         has_special_energy_right=includes_special,
+        special_expire_time=expire_date if includes_special else None,
     )
-    if hasattr(Tenant, "special_expire_time"):
-        tenant_kwargs["special_expire_time"] = expire_date if includes_special else None
-    if hasattr(Tenant, "bot_token_hash") and bot_token_hash is not None:
-        tenant_kwargs["bot_token_hash"] = bot_token_hash
 
     new_tenant = Tenant(**tenant_kwargs)
     session.add(new_tenant)
@@ -364,12 +376,15 @@ async def process_withdraw_decision_atomic(
     *,
     order_id: int,
     action: str,
+    operator_id: Optional[int] = None,
 ) -> dict:
     """
-    提现工单原子审批/驳回（修复 F-10 并发重复驳回与余额覆盖）：
+    提现工单原子审批/驳回（修复 F-10 并发重复驳回与余额覆盖 & F-29 账变审计流水）：
     - 使用 FOR UPDATE 行锁锁定 WithdrawOrder，校验 status == 'PENDING'
-    - 驳回时采用 SQL 原子增量 UPDATE tenants SET profit_balance = profit_balance + :amt
+    - 驳回时采用 SQL 原子增量 UPDATE tenants SET profit_balance = profit_balance + :amt 并同事务写入 BalanceAuditLog
     """
+    from utils.audit import record_balance_audit
+
     if action not in ("approve", "reject"):
         return {"ok": False, "error": "❌ 非法的审核动作。"}
 
@@ -394,16 +409,33 @@ async def process_withdraw_decision_atomic(
         return {"ok": False, "error": "❌ 数据异常：找不到申请该提现的代理账户记录。"}
 
     now = utc_now()
+    amount = Decimal(str(order.amount))
     if action == "approve":
         order.status = "PAID"
         order.handled_at = now
     else:
         order.status = "REJECTED"
         order.handled_at = now
+        before = Decimal(str(tenant.profit_balance or 0))
+        after = before + amount
         await session.execute(
             update(Tenant)
             .where(Tenant.id == tenant.id)
-            .values(profit_balance=Tenant.profit_balance + order.amount)
+            .values(profit_balance=Tenant.profit_balance + amount)
+        )
+        record_balance_audit(
+            session,
+            operator_type="admin",
+            operator_id=operator_id,
+            tenant_id=tenant.id,
+            account_type="TENANT_PROFIT",
+            delta_amount=amount,
+            balance_before=before,
+            balance_after=after,
+            ref_order_type="WITHDRAW",
+            ref_order_id=order.id,
+            reason=f"提现工单 #{order.id} 审核驳回原路退回利润",
+            idempotency_key=f"withdraw_reject:{order.id}",
         )
 
     return {
@@ -412,5 +444,5 @@ async def process_withdraw_decision_atomic(
         "order_id": order.id,
         "tenant_id": tenant.id,
         "owner_tg_id": int(tenant.owner_tg_id),
-        "amount": Decimal(str(order.amount)),
+        "amount": amount,
     }

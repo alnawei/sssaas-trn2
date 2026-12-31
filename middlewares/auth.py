@@ -1,6 +1,5 @@
 # middlewares/auth.py
 
-from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict
 
 from aiogram import BaseMiddleware
@@ -60,7 +59,15 @@ class AuthMiddleware(BaseMiddleware):
 
             if not is_master_bot:
                 # ------ 场景 A：当前是【租户克隆机器人】 ------
-                tenant_bot_stmt = select(Tenant).where(Tenant.bot_token == bot_token)
+                from utils.crypto import secret_manager
+
+                token_hashes = secret_manager.all_token_hashes(bot_token)
+                if secret_manager.require_encrypted:
+                    tenant_bot_stmt = select(Tenant).where(Tenant.bot_token_hash.in_(token_hashes))
+                else:
+                    tenant_bot_stmt = select(Tenant).where(
+                        (Tenant.bot_token_hash.in_(token_hashes)) | (Tenant.bot_token == bot_token)
+                    )
                 bot_tenant_owner = await session.scalar(tenant_bot_stmt)
 
                 if not bot_tenant_owner:

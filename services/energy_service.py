@@ -308,15 +308,18 @@ async def resolve_manual_review_order(
     *,
     order_id: int,
     action: str,
+    operator_id: Optional[int] = None,
 ) -> dict:
     """
-    统一人工审核裁决器（完整覆盖 BALANCE_*、租户 DIRECT_SPECIAL_* 与超管直营 tenant_id=0）：
+    统一人工审核裁决器（完整覆盖 BALANCE_*、租户 DIRECT_SPECIAL_* 与超管直营 tenant_id=0，并写入账变审计流水）：
     - BALANCE_* + success: 仅此处给租户 profit_balance 原子加分润
     - BALANCE_* + refund: 原子退还 C 端用户 balance，并返回 sub_bot 通知目标
     - DIRECT_SPECIAL_* (tenant_id > 0) + success: 仅标记 SUCCESS，严禁再加 profit_balance（修复 NEW-02）
     - DIRECT_SPECIAL_* (tenant_id > 0) + refund: 原子退还租户 deposit_balance (admin_base_cost)
     - DIRECT_SPECIAL_* (tenant_id == 0) + success/refund: 更新状态（不误改租户账户）
     """
+    from utils.audit import record_balance_audit
+
     if action not in ("success", "refund"):
         return {"ok": False, "error": "未知操作。"}
 
@@ -338,13 +341,35 @@ async def resolve_manual_review_order(
         if is_balance:
             markup = to_decimal(order.tenant_markup)
             if markup > 0:
-                res = await session.execute(
+                tenant = await session.scalar(
+                    select(Tenant)
+                    .where(Tenant.id == order.tenant_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if not tenant:
+                    return {"ok": False, "error": f"找不到租户 #{order.tenant_id}，无法入账分润。"}
+                before = to_decimal(tenant.profit_balance)
+                after = before + markup
+                await session.execute(
                     update(Tenant)
                     .where(Tenant.id == order.tenant_id)
                     .values(profit_balance=Tenant.profit_balance + markup)
                 )
-                if res.rowcount != 1:
-                    return {"ok": False, "error": f"找不到租户 #{order.tenant_id}，无法入账分润。"}
+                record_balance_audit(
+                    session,
+                    operator_type="admin",
+                    operator_id=operator_id,
+                    tenant_id=tenant.id,
+                    account_type="TENANT_PROFIT",
+                    delta_amount=markup,
+                    balance_before=before,
+                    balance_after=after,
+                    ref_order_type=order.order_type,
+                    ref_order_id=order.id,
+                    reason=f"人工确认能量订单 #{order.id} 成功并补记分润",
+                    idempotency_key=f"manual_review:success:{order.id}",
+                )
             order.status = "SUCCESS"
         else:
             # DIRECT_SPECIAL_*：租户已在自己的特价收款地址直接收到用户付款，绝不向 profit_balance 重复入账！
@@ -372,8 +397,25 @@ async def resolve_manual_review_order(
         if not user:
             return {"ok": False, "error": "找不到用户记录，无法自动退款。"}
 
+        before = to_decimal(user.balance)
         refund_amount = mark_order_refunded(order)
         refund_user_balance(user, refund_amount)
+        after = to_decimal(user.balance)
+        record_balance_audit(
+            session,
+            operator_type="admin",
+            operator_id=operator_id,
+            tenant_id=order.tenant_id,
+            user_id=user.id,
+            account_type="USER_BALANCE",
+            delta_amount=refund_amount,
+            balance_before=before,
+            balance_after=after,
+            ref_order_type=order.order_type,
+            ref_order_id=order.id,
+            reason=f"人工确认余额购能订单 #{order.id} 失败并退还散客余额",
+            idempotency_key=f"manual_review:refund:{order.id}",
+        )
         return {
             "ok": True,
             "action": "refund",
@@ -404,10 +446,26 @@ async def resolve_manual_review_order(
         refund_amount = to_decimal(order.admin_base_cost)
         order.status = "FAILED_REFUNDED"
         if refund_amount > 0:
+            before = to_decimal(tenant.deposit_balance)
+            after = before + refund_amount
             await session.execute(
                 update(Tenant)
                 .where(Tenant.id == tenant.id)
                 .values(deposit_balance=Tenant.deposit_balance + refund_amount)
+            )
+            record_balance_audit(
+                session,
+                operator_type="admin",
+                operator_id=operator_id,
+                tenant_id=tenant.id,
+                account_type="TENANT_DEPOSIT",
+                delta_amount=refund_amount,
+                balance_before=before,
+                balance_after=after,
+                ref_order_type=order.order_type,
+                ref_order_id=order.id,
+                reason=f"人工确认特价直转订单 #{order.id} 失败并退还代理本金",
+                idempotency_key=f"manual_review:refund:{order.id}",
             )
         return {
             "ok": True,
