@@ -29,6 +29,9 @@ CREATE TABLE `block_scan_pointers` (
   `last_scanned_block` bigint(20) NOT NULL,
   `address` varchar(64) DEFAULT NULL,
   `asset_type` varchar(16) DEFAULT NULL,
+  `next_fingerprint` varchar(255) DEFAULT NULL,
+  `snapshot_max_ts` bigint(20) DEFAULT NULL,
+  `checkpoint_node_id` int(11) DEFAULT NULL,
   `updated_at` datetime DEFAULT NULL,
   PRIMARY KEY (`job_name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;

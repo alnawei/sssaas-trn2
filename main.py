@@ -84,94 +84,167 @@ async def startup_all_active_bots():
 
 
 
+import os
+import sys
+from cron_jobs import shutdown_scheduler
+from services.instance_lock import APP_LEADER_LOCK, LocalFileLock, MySQLNamedLock
+
+
 async def main():
     logging.info("🚀=========================================🚀")
     logging.info("    Telegram 多租户能量 SaaS 平台正在启动...")
     logging.info("🚀=========================================🚀")
 
-    
-    # 0. 数据库配置自检与底层初始化 (必须第一步执行)
-    await init_system_config()
+    stop_event = asyncio.Event()
+    file_lock: LocalFileLock | None = None
+    app_lock: MySQLNamedLock | None = None
+    master_bot: Bot | None = None
+    master_dp: Dispatcher | None = None
+    redis_client: Redis | None = None
+    background_tasks: list[asyncio.Task] = []
 
-    # 1. 启动生命周期管理
-    start_scheduler()
-    await startup_all_active_bots()
-    # ... 保留原有的其余启动代码 ...
-    # 使用 create_task 提交到 asyncio 循环中静默运行，不要加 await (防阻塞)
-    price_task = asyncio.create_task(auto_update_netts_price(AsyncSessionLocal))
-    # 2. 初始化母平台机器人
-    master_bot = Bot(token=MASTER_BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
-    
-    # 挂载 RedisStorage
-    redis_client = Redis.from_url(REDIS_URL, decode_responses=True)
-    master_storage = RedisStorage(redis_client, key_builder=DefaultKeyBuilder(with_bot_id=True))
-    master_dp = Dispatcher(storage=master_storage)
-    
-    # 挂载第一道防线：Redis 漏斗防刷 (母平台也防 DDOS)
-    throttle_mw = ThrottlingMiddleware(redis_client, rate_limit=1)
-    master_dp.message.outer_middleware(throttle_mw)
-    master_dp.callback_query.outer_middleware(throttle_mw)
+    async def _on_app_lock_lost(reason: str) -> None:
+        logging.critical("🚨 [Main] 应用级主实例锁已丢失 (%s)，立即停止轮询、定时任务与所有子机器人！", reason)
+        stop_event.set()
+        shutdown_scheduler()
+        for t in background_tasks:
+            if not t.done():
+                t.cancel()
+        for tid in list(bot_manager._running_bots.keys()):
+            try:
+                await bot_manager.unmount_bot(tid)
+            except Exception as exc:
+                logging.error("⚠️ [Main] 失锁卸载子机器人 #%s 失败: %s", tid, exc)
+        if master_dp is not None:
+            try:
+                await master_dp.stop_polling()
+            except Exception as exc:
+                logging.warning("⚠️ [Main] 失锁停止母机器人轮询异常: %s", exc)
 
-    # 挂载第二道防线：鉴权与状态判定
-    master_dp.message.outer_middleware(AuthMiddleware())
-    master_dp.callback_query.outer_middleware(AuthMiddleware())
-    
-    # 👇 【修复重点4】：主机器人专职接待管理层，只挂载这俩！
-    master_dp.include_router(admin_router)
-    master_dp.include_router(tenant_router)
-    master_dp.include_router(tenant_activation_router)
-    
-    # 🐛 [Bug 2 修复的最核心]：把散客入口也挂载给母平台！否则 /start 会直接被丢弃！
-    master_dp.include_router(get_user_router())  
+    # -1. 应用级单实例保护（阻止同机/跨机多实例同时启动轮询、Scheduler 与扫块）
+    lock_file_path = os.getenv("APP_LOCK_FILE", "").strip()
+    if lock_file_path:
+        file_lock = LocalFileLock(lock_file_path)
+        if not file_lock.acquire():
+            logging.critical("🚫 [Main] 本地进程文件锁 %s 已被占用，禁止重复启动多实例！", lock_file_path)
+            raise SystemExit(1)
 
-    logging.info("👑 母平台机器人主进程已就绪，开始接收消息...")
-    
-    # ⚠️ 点火挂载：全局财务报警雷达 (成功注入 Netts API 模块)
-    monitor_task = asyncio.create_task(run_financial_monitor(AsyncSessionLocal, master_bot, netts_api))
-    scanner_task = asyncio.create_task(run_scanner(master_bot, AsyncSessionLocal))
-    cleanup_task = asyncio.create_task(run_cleanup_cron(AsyncSessionLocal))
+    app_lock = MySQLNamedLock(
+        engine,
+        APP_LEADER_LOCK,
+        heartbeat_interval=15.0,
+        on_lock_lost=_on_app_lock_lost,
+    )
+    if not await app_lock.acquire(timeout=0):
+        if file_lock is not None:
+            file_lock.release()
+        await engine.dispose()
+        logging.critical("🚫 [Main] MySQL 应用级单实例锁 %s 已被其他实例持有，禁止多实例并发运行！", APP_LEADER_LOCK)
+        raise SystemExit(1)
+
     try:
+        # 0. 数据库配置自检与底层初始化 (必须第一步执行)
+        await init_system_config()
+
+        # 1. 启动生命周期管理
+        start_scheduler()
+        await startup_all_active_bots()
+        price_task = asyncio.create_task(auto_update_netts_price(AsyncSessionLocal))
+        background_tasks.append(price_task)
+
+        # 2. 初始化母平台机器人
+        master_bot = Bot(token=MASTER_BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+
+        # 挂载 RedisStorage
+        redis_client = Redis.from_url(REDIS_URL, decode_responses=True)
+        master_storage = RedisStorage(redis_client, key_builder=DefaultKeyBuilder(with_bot_id=True))
+        master_dp = Dispatcher(storage=master_storage)
+
+        # 挂载第一道防线：Redis 漏斗防刷 (母平台也防 DDOS)
+        throttle_mw = ThrottlingMiddleware(redis_client, rate_limit=1)
+        master_dp.message.outer_middleware(throttle_mw)
+        master_dp.callback_query.outer_middleware(throttle_mw)
+
+        # 挂载第二道防线：鉴权与状态判定
+        master_dp.message.outer_middleware(AuthMiddleware())
+        master_dp.callback_query.outer_middleware(AuthMiddleware())
+
+        master_dp.include_router(admin_router)
+        master_dp.include_router(tenant_router)
+        master_dp.include_router(tenant_activation_router)
+        master_dp.include_router(get_user_router())
+
+        logging.info("👑 母平台机器人主进程已就绪，开始接收消息...")
+
+        monitor_task = asyncio.create_task(run_financial_monitor(AsyncSessionLocal, master_bot, netts_api))
+        scanner_task = asyncio.create_task(run_scanner(master_bot, AsyncSessionLocal, engine=engine, stop_event=stop_event))
+        cleanup_task = asyncio.create_task(run_cleanup_cron(AsyncSessionLocal, engine=engine, stop_event=stop_event))
+        background_tasks.extend([monitor_task, scanner_task, cleanup_task])
+
         # 启动机器人轮询 (非阻塞地与 scanner_task 并发运行)
         await master_dp.start_polling(master_bot)
+        if stop_event.is_set() and app_lock.lost_event.is_set():
+            logging.critical("🛑 [Main] 因主实例锁丢失退出进程，等待进程管理器受控重启。")
+            raise SystemExit(2)
     finally:
         logging.info("🧹 正在执行优雅退出...")
-        
-        # 🛡️ SRE 加固：第一步：发出取消信号，并收集所有没死透的任务
+        stop_event.set()
+        shutdown_scheduler()
+
         pending_tasks = []
-        
-        for task_name in ['price_task', 'monitor_task', 'scanner_task', 'cleanup_task']:
-            if task_name in locals() and not locals()[task_name].done():
-                t = locals()[task_name]
+        for t in background_tasks:
+            if not t.done():
                 t.cancel()
                 pending_tasks.append(t)
-                
-        await master_bot.session.close()
-        
+
+        if master_bot is not None:
+            try:
+                await master_bot.session.close()
+            except Exception as exc:
+                logging.warning("⚠️ 关闭母机器人会话异常: %s", exc)
+
         # 优雅关闭所有子机器人及其轮询任务
-        for tenant_id, (sub_bot, sub_task, _sub_dp) in bot_manager._running_bots.items():
-            await sub_bot.session.close()
+        for tenant_id in list(bot_manager._running_bots.keys()):
+            sub_info = bot_manager._running_bots.get(tenant_id)
+            if not sub_info:
+                continue
+            sub_bot, sub_task, _sub_dp = sub_info
             if sub_task and not sub_task.done():
                 sub_task.cancel()
                 pending_tasks.append(sub_task)
+            try:
+                await sub_bot.session.close()
+            except Exception:
+                pass
 
-        # 🛡️ SRE 核心修复：第二步：在拉闸前，强制等待所有被取消的任务【真正完成遗嘱执行】
         if pending_tasks:
-            # return_exceptions=True 保证就算任务取消时报错，也不会影响我们后续的关机流程
             await asyncio.gather(*pending_tasks, return_exceptions=True)
             logging.info(f"✅ {len(pending_tasks)} 个后台挂起任务已彻底交接并终止。")
 
-        # 🛡️ 终极收尾：第三步：此时所有任务都已把连接还给连接池，可以安全销毁了！
+        if redis_client is not None:
+            try:
+                await redis_client.aclose()
+            except Exception as exc:
+                logging.warning("⚠️ 关闭 Redis 连接异常: %s", exc)
+
+        if app_lock is not None:
+            await app_lock.release()
+        if file_lock is not None:
+            file_lock.release()
+
         try:
-            from models import engine
             await engine.dispose()
             logging.info("🔌 数据库异步连接池已安全释放。")
         except Exception as db_err:
             logging.error(f"⚠️ 释放数据库连接池时发生异常: {db_err}")
-                
+
         logging.info("💤 系统已安全关停。")
+
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
         logging.info("🛑 收到用户强制退出信号！")
+    except SystemExit as exc:
+        sys.exit(exc.code)

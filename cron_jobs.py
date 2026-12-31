@@ -67,15 +67,38 @@ async def cleanup_expired_unused_codes():
             logging.info("✨ 暂无超过 10 天未使用的激活码。")
 
 
+_scheduler: AsyncIOScheduler | None = None
+
+
 def start_scheduler():
     """启动全局定时任务引擎"""
+    global _scheduler
+    if _scheduler is not None and _scheduler.running:
+        return _scheduler
+
     scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
     
     # 每天凌晨 03:00 执行僵尸租户清理
-    scheduler.add_job(cleanup_zombie_tenants, trigger='cron', hour=3, minute=0)
+    scheduler.add_job(cleanup_zombie_tenants, trigger='cron', hour=3, minute=0, id='cleanup_zombie_tenants', replace_existing=True)
     
     # 【新增】每天凌晨 03:30 执行废弃激活码清理
-    scheduler.add_job(cleanup_expired_unused_codes, trigger='cron', hour=3, minute=30)
+    scheduler.add_job(cleanup_expired_unused_codes, trigger='cron', hour=3, minute=30, id='cleanup_expired_unused_codes', replace_existing=True)
     
     scheduler.start()
+    _scheduler = scheduler
     logging.info("⏰ APScheduler 定时任务引擎已启动。包含：[僵尸租户清理]、[废弃卡密销毁]")
+    return scheduler
+
+
+def shutdown_scheduler() -> None:
+    """安全关闭 APScheduler，防止失锁或优雅退出后定时任务继续触发"""
+    global _scheduler
+    if _scheduler is not None:
+        try:
+            if _scheduler.running:
+                _scheduler.shutdown(wait=False)
+                logging.info("🛑 APScheduler 定时任务引擎已安全关闭。")
+        except Exception as exc:
+            logging.warning(f"⚠️ 关闭 APScheduler 发生异常: {exc}")
+        finally:
+            _scheduler = None

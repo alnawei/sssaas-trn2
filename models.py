@@ -75,6 +75,9 @@ class BlockScanPointer(Base):
     last_scanned_block = Column(BigInteger, nullable=False)
     address = Column(String(64))
     asset_type = Column(String(16))
+    next_fingerprint = Column(String(255), nullable=True)
+    snapshot_max_ts = Column(BigInteger, nullable=True)
+    checkpoint_node_id = Column(Integer, nullable=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 # ==================== 4. 核心租户表 ====================

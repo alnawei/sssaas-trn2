@@ -388,34 +388,62 @@ async def purge_processed_tx_history(session: AsyncSession, now: Optional[dateti
 
     return deleted_count
 
-async def run_cleanup_cron(session_maker):
+async def run_cleanup_cron(
+    session_maker,
+    *,
+    engine=None,
+    acquire_lock: bool = True,
+    stop_event: Optional[asyncio.Event] = None,
+):
     """
-    自动清理失效待支付单、过期防重放哈希、特价超时处理中订单
+    自动清理失效待支付单、过期防重放哈希、特价超时处理中订单（带单实例分布式锁保护）
     """
+    from models import engine as default_engine
+    from services.instance_lock import CLEANUP_LEADER_LOCK, MySQLNamedLock
+
     logging.info("🧹 [Cleanup Cron] 自动清理任务已后台启动...")
+    lock_engine = engine or default_engine
+    cleanup_lock: Optional[MySQLNamedLock] = None
 
-    while True:
-        try:
-            async with session_maker() as session:
-                now = datetime.utcnow()
-                order_stats = await expire_and_prune_stale_orders(session, now=now)
-                timeout_closed = await finalize_stale_special_orders(session, now=now)
-                processed_deleted = await purge_processed_tx_history(session, now=now)
-                financial_stats = await rollup_and_prune_financial_details(session, now=now)
+    try:
+        while stop_event is None or not stop_event.is_set():
+            if acquire_lock:
+                if cleanup_lock is None or not cleanup_lock.is_held:
+                    if cleanup_lock is not None:
+                        await cleanup_lock.release()
+                    cleanup_lock = MySQLNamedLock(lock_engine, CLEANUP_LEADER_LOCK, heartbeat_interval=15.0)
+                    got_lock = await cleanup_lock.acquire(timeout=0)
+                    if not got_lock:
+                        logging.warning("⚠️ [Cleanup Cron] 已有其他实例持有清理锁，本实例待命重试...")
+                        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+                        continue
 
-            if any(order_stats.values()) or timeout_closed or processed_deleted or any(financial_stats.values()):
-                logging.info(
-                    "🧹 [Cleanup Cron] 本轮完成："
-                    f"微充删除 {order_stats['micro_deleted']} 条，"
-                    f"SaaS 删除 {order_stats['saas_deleted']} 条，"
-                    f"特价超时关闭 {timeout_closed} 条，"
-                    f"processed_txs 删除 {processed_deleted} 条，"
-                    f"汇总天数 {financial_stats['summary_days']} 天，"
-                    f"明细删除 {financial_stats['micro_deleted'] + financial_stats['energy_deleted'] + financial_stats['withdraw_deleted'] + financial_stats['saas_deleted']} 条，"
-                    f"旧汇总删除 {financial_stats['summary_deleted']} 条。"
-                )
+            try:
+                async with session_maker() as session:
+                    now = datetime.utcnow()
+                    order_stats = await expire_and_prune_stale_orders(session, now=now)
+                    timeout_closed = await finalize_stale_special_orders(session, now=now)
+                    processed_deleted = await purge_processed_tx_history(session, now=now)
+                    financial_stats = await rollup_and_prune_financial_details(session, now=now)
 
-        except Exception as e:
-            logging.error(f"❌ [Cleanup Cron] 清理任务发生异常: {str(e)}", exc_info=True)
+                if any(order_stats.values()) or timeout_closed or processed_deleted or any(financial_stats.values()):
+                    logging.info(
+                        "🧹 [Cleanup Cron] 本轮完成："
+                        f"微充删除 {order_stats['micro_deleted']} 条，"
+                        f"SaaS 删除 {order_stats['saas_deleted']} 条，"
+                        f"特价超时关闭 {timeout_closed} 条，"
+                        f"processed_txs 删除 {processed_deleted} 条，"
+                        f"汇总天数 {financial_stats['summary_days']} 天，"
+                        f"明细删除 {financial_stats['micro_deleted'] + financial_stats['energy_deleted'] + financial_stats['withdraw_deleted'] + financial_stats['saas_deleted']} 条，"
+                        f"旧汇总删除 {financial_stats['summary_deleted']} 条。"
+                    )
 
-        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logging.error(f"❌ [Cleanup Cron] 清理任务发生异常: {str(e)}", exc_info=True)
+
+            await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+    finally:
+        if cleanup_lock is not None:
+            await cleanup_lock.release()
