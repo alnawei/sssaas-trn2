@@ -25,16 +25,24 @@ async def apply_micro_deposit(session, tx_hash: str, amount: Decimal):
     if not order:
         return None
 
-    user = await session.scalar(select(User).where(User.id == order.user_id).with_for_update())
     tenant = await session.scalar(select(Tenant).where(Tenant.id == order.tenant_id).with_for_update())
-    if not user or not tenant:
+    if not tenant:
         return None
 
+    is_tenant_deposit = (getattr(order, "order_scope", None) == "TENANT_DEPOSIT") or (order.user_id is None)
     order.status = "SUCCESS"
-    if user.tg_user_id == tenant.owner_tg_id:
+    order.tx_hash = tx_hash
+
+    if is_tenant_deposit:
         tenant.deposit_balance = Decimal(str(tenant.deposit_balance or 0)) + order.expected_amount
     else:
-        user.balance = Decimal(str(user.balance or 0)) + order.expected_amount
+        user = await session.scalar(select(User).where(User.id == order.user_id).with_for_update())
+        if not user:
+            return None
+        if user.tg_user_id == tenant.owner_tg_id and getattr(order, "order_scope", None) == "TENANT_DEPOSIT":
+            tenant.deposit_balance = Decimal(str(tenant.deposit_balance or 0)) + order.expected_amount
+        else:
+            user.balance = Decimal(str(user.balance or 0)) + order.expected_amount
 
     session.add(ProcessedTx(tx_hash=tx_hash))
     return order

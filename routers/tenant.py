@@ -29,15 +29,6 @@ def format_amount(amount):
     return s.rstrip('0').rstrip('.') if '.' in s else s
 
 
-async def acquire_mysql_lock(session: AsyncSession, lock_name: str, timeout: int = 3) -> bool:
-    result = await session.execute(text("SELECT GET_LOCK(:name, :timeout)"), {"name": lock_name, "timeout": timeout})
-    return result.scalar() == 1
-
-
-async def release_mysql_lock(session: AsyncSession, lock_name: str) -> None:
-    await session.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": lock_name})
-
-
 # ==================== 1. 租户管理路由 (给老租户用) ====================
 tenant_router = Router(name="tenant_router")
 tenant_router.message.filter(RoleFilter(["tenant"]))
@@ -48,39 +39,32 @@ async def tenant_start(message: Message, current_tenant: Tenant, session: AsyncS
     await state.clear()
     sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
     is_global_enabled = getattr(sys_config, "is_special_energy_global_enabled", True)
-    
-    # 判定当前租户是否是依然存活的 VIP 特权用户
-    now = datetime.utcnow()
-    is_active_vip = current_tenant.has_special_energy_right and current_tenant.expire_time > now
-    
+    is_active_vip = _tenant_has_active_vip(current_tenant)
+
     await message.answer(
-        "🏠 欢迎来到管理中心：", 
+        "🏠 欢迎来到管理中心：",
         reply_markup=build_tenant_keyboard(is_global_enabled, is_active_vip)
     )
 
 class TenantWithdrawFSM(StatesGroup):
     waiting_for_amount = State()
-# 👇 新增：代理本金充值状态机
+
 class TenantDepositFSM(StatesGroup):
     waiting_for_amount = State()
 
 class TenantSpecialFSM(StatesGroup):
     wait_special_address = State()
     wait_markup_special = State()
-    wait_special_address = State()
     wait_special_price_65k = State()
     wait_special_price_131k = State()
 
 @tenant_router.message(StateFilter('*'), F.text == "🏠 个人中心")
 async def tenant_dashboard(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
-    await state.clear() # 强制清理残留状态
-    
-    # 💡 核心修复：直接判定该租户是否为存活的 VIP 老客户
-    now = datetime.utcnow()
-    is_active_vip = current_tenant.has_special_energy_right and current_tenant.expire_time > now
-    
+    await state.clear()
+
+    is_active_vip = _tenant_has_active_vip(current_tenant)
     total_balance = current_tenant.deposit_balance + current_tenant.profit_balance
-    
+
     text = (
         f"🏠 <b>代理控制台首页</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
@@ -89,120 +73,63 @@ async def tenant_dashboard(message: Message, current_tenant: Tenant, session: As
         f"⏱ <b>授权到期时间</b>: {current_tenant.expire_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
     )
-    
-    # 只要是活跃的 VIP，就强制显示分层资金，无视超管全局开关
+
     if is_active_vip:
         text += f"💰 <b>账户余额</b>：{format_amount(total_balance)} TRX\n(包含本金：{format_amount(current_tenant.deposit_balance)} | 利润：{format_amount(current_tenant.profit_balance)})\n"
     else:
         text += f"💰 <b>账户余额</b>：{format_amount(total_balance)} TRX\n"
-        
+
     text += "━━━━━━━━━━━━━━━━━━\n📝 <i>提示：如需提现获利余额，请先在【机器设置】中绑定提现地址，然后点击下方按钮。</i>"
-    
+
     kb_builder = InlineKeyboardBuilder()
-    
-    # 1. 常驻按钮：提现利润
     kb_builder.row(InlineKeyboardButton(text="💸 申请提现", callback_data="tenant_withdraw_apply"))
-    
-    # 2. 只要是活跃的 VIP，就强制挂载充值入口！
     if is_active_vip:
         kb_builder.row(InlineKeyboardButton(text="💳 账户充值", callback_data="tenant_recharge"))
-    
+
     await message.answer(text, reply_markup=kb_builder.as_markup(), parse_mode="HTML")
-# =========================================================
-# 代理/租户本金充值流程 (尾数单全自动核销版)
-# =========================================================
-# 代理/租户本金充值流程 (专属 VIP 预存入口)
-# =========================================================
-# =========================================================
-# 代理/租户本金充值流程 (防误转账隐藏地址 + 快捷金额 UI 版)
-# =========================================================
 
-# 💡 核心抽离：将生成尾数订单的逻辑封装为复用函数，供快捷按钮和自定义输入共同调用
+
+# 💡 核心抽离：统一通过独立物理连接锁分配代理本金微充尾数订单 (修复 F-13、F-15)
 async def _generate_tenant_tail_order(wait_msg: Message, base_amount: int, current_tenant: Tenant, session: AsyncSession, tg_user_id: int):
-    try:
-        sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
-        master_wallet = getattr(sys_config, "master_receive_address", "未配置")
+    from models import AsyncSessionLocal
+    from services.order_allocator import allocate_micro_deposit_order
 
-        now_time = datetime.utcnow()
-        expire_time = now_time + timedelta(minutes=10)
-        
-        final_amount = None
-        is_three_digits = False
+    alloc = await allocate_micro_deposit_order(
+        AsyncSessionLocal,
+        tenant_id=current_tenant.id,
+        user_id=None,
+        order_scope="TENANT_DEPOSIT",
+        base_amount=base_amount,
+    )
+    if not alloc.get("ok"):
+        await wait_msg.edit_text(alloc.get("error", "❌ 充值订单生成失败，请稍后重试。"))
+        return
 
-        # === 阶段一：2 位小数尾数排重 ===
-        for _ in range(40):
-            tail_int = random.randint(1, 99)
-            tail_str = f"0.{tail_int:02d}"
-            test_amount = Decimal(str(base_amount)) + Decimal(tail_str)
-            
-            stmt = select(MicroDepositOrder).where(
-                MicroDepositOrder.expected_amount == test_amount,
-                MicroDepositOrder.status == 'PENDING',
-                MicroDepositOrder.expired_at > now_time
-            )
-            if not (await session.execute(stmt)).scalar_one_or_none():
-                final_amount = test_amount
-                break
+    final_amount = alloc["expected_amount"]
+    is_three_digits = alloc["is_three_digits"]
+    master_wallet = alloc["master_address"]
+    amount_display = f"{final_amount:.2f}" if not is_three_digits else f"{final_amount:.3f}"
+    reuse_tip = "\nℹ️ <i>已为您复用当前有效待支付订单。</i>" if alloc.get("reused") else ""
 
-        # === 阶段二：自动降级 3 位小数尾数 ===
-        if not final_amount:
-            is_three_digits = True
-            for _ in range(50):
-                tail_int = random.randint(1, 999)
-                if tail_int % 10 == 0: continue
-                tail_str = f"0.{tail_int:03d}"
-                test_amount = Decimal(str(base_amount)) + Decimal(tail_str)
-                
-                stmt = select(MicroDepositOrder).where(
-                    MicroDepositOrder.expected_amount == test_amount,
-                    MicroDepositOrder.status == 'PENDING',
-                    MicroDepositOrder.expired_at > now_time
-                )
-                if not (await session.execute(stmt)).scalar_one_or_none():
-                    final_amount = test_amount
-                    break
+    invoice_text = (
+        "✅ <b>专属充值订单已生成！</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🚨 <b>⚠️ 核心安全警告（非常重要）：</b>\n"
+        "系统采用智能尾数识别记账，请务必<b>【一分不差】</b>地转账下方带有小数点的精确金额！\n"
+        "多付、少付、抹零、或者自行凑整均会导致资金丢失且无法自动到账！\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "💰 <b>需转账精确金额：</b>\n"
+        f"<code>{amount_display}</code> TRX 👈 <i>(点击数字自动复制)</i>\n\n"
+        "📥 <b>充值收款地址：</b>\n"
+        f"<code>{master_wallet}</code> 👈 <i>(点击地址自动复制)</i>\n\n"
+        "⏱ <i>本订单有效期仅 <b>10 分钟</b>，请抓紧时间支付。链上确认后约 1 分钟自动核销并增加进货本金。</i>"
+        f"{reuse_tip}"
+    )
 
-        if not final_amount:
-            return await wait_msg.edit_text("❌ 当前充值通道极其繁忙，请稍后或更换金额重试。")
-
-        user_id_val = None
-        fractional_val = final_amount - Decimal(str(base_amount))
-
-        new_order = MicroDepositOrder(
-            tenant_id=current_tenant.id,
-            user_id=user_id_val,
-            base_amount=base_amount,
-            fractional_amount=fractional_val,
-            expected_amount=final_amount,
-            status='PENDING',
-            expired_at=expire_time
-        )
-        session.add(new_order)
-        await session.commit()
-
-        amount_display = f"{final_amount:.2f}" if not is_three_digits else f"{final_amount:.3f}"
-        invoice_text = (
-            "✅ <b>专属充值订单已生成！</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "🚨 <b>⚠️ 核心安全警告（非常重要）：</b>\n"
-            "系统采用智能尾数识别记账，请务必<b>【一分不差】</b>地转账下方带有小数点的精确金额！\n"
-            "多付、少付、抹零、或者自行凑整均会导致资金丢失且无法自动到账！\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "💰 <b>需转账精确金额：</b>\n"
-            f"<code>{amount_display}</code> TRX 👈 <i>(点击数字自动复制)</i>\n\n"
-            "📥 <b>充值收款地址：</b>\n"
-            f"<code>{master_wallet}</code> 👈 <i>(点击地址自动复制)</i>\n\n"
-            "⏱ <i>本订单有效期仅 <b>10 分钟</b>，请抓紧时间支付。转账后 1-3 分钟内智能合约自动为您核销并增加进货本金。</i>"
-        )
-        
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔙 返回个人中心", callback_data="back_to_tenant_home")]
-        ])
-        await wait_msg.edit_text(invoice_text, reply_markup=kb, parse_mode="HTML")
-
-    except Exception as e:
-        await session.rollback()
-        await wait_msg.edit_text(f"❌ 专属通道锁定失败，入库异常：{str(e)}")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 返回个人中心", callback_data="back_to_tenant_home")]
+    ])
+    await wait_msg.edit_text(invoice_text, reply_markup=kb, parse_mode="HTML")
 
 
 # 1. 触发充值：隐藏地址，展示快捷金额矩阵
@@ -707,81 +634,81 @@ async def process_activation_code(message: Message, state: FSMContext, session: 
 
 @tenant_activation_router.message(TenantActivationStates.wait_token)
 async def process_bot_token(message: Message, state: FSMContext, session: AsyncSession):
-    """处理用户提交的 Bot Token，精准下发卡密对应的时长与特价权限"""
+    """处理用户提交的 Bot Token，原子核销激活码并精准下发时长与特价权限 (修复 F-09、NEW-06)"""
+    import re
+    from sqlalchemy.exc import IntegrityError
+    from config import MASTER_BOT_TOKEN
+    from services.order_allocator import redeem_activation_code_atomic
+
+    if not message.text:
+        return await message.answer("❌ 请发送纯文本格式的 Bot Token，或发送 /cancel 取消。")
     token = message.text.strip()
-    if ":" not in token:
+    if token.lower() == "/cancel":
+        await state.clear()
+        return await message.answer("✅ 已取消激活操作。")
+    if not re.match(r"^\d+:[A-Za-z0-9_-]+$", token):
         return await message.answer("❌ Token 格式不正确，请重新发送！")
-    
+    if token == MASTER_BOT_TOKEN:
+        return await message.answer("❌ 禁止使用母平台主机器人 Token！")
+
     data = await state.get_data()
     valid_code = data.get("valid_code")
+    if not valid_code:
+        await state.clear()
+        return await message.answer("❌ 激活会话已过期，请重新发送 /activate 开始。")
+
     user_id = message.from_user.id
-    
-    existing_tenant = await session.scalar(select(Tenant).where(Tenant.owner_tg_id == user_id))
-    if existing_tenant:
-        return await message.answer("⚠️ 您当前已经是代理，无需重复激活！", reply_markup=build_tenant_keyboard(True))
 
     try:
-        # 1. 重新查询该卡密的真实物理属性，防越权与死代码
-        code_obj = await session.scalar(select(ActivationCode).where(ActivationCode.code == valid_code))
-        if not code_obj or code_obj.is_used:
-            return await message.answer("❌ 激活码已失效，请联系管理员。")
-
-        # 提取动态天数与特价能量特权
-        duration_days = code_obj.duration_days
-        includes_special = code_obj.includes_special_energy
-        
-        expire_date = datetime.utcnow() + timedelta(days=duration_days)
-        
-        # 2. 完美映射：写入真实到期时间，并同步下发特价发货特权！
-        new_tenant = Tenant(
-            owner_tg_id=user_id,
+        res = await redeem_activation_code_atomic(
+            session,
+            code_str=valid_code,
+            tg_user_id=user_id,
             bot_token=token,
-            is_active=True,
-            expire_time=expire_date,
-            has_special_energy_right=includes_special  # 👈 核心修复：同步特价特权
         )
-        session.add(new_tenant)
-        await session.flush()
-        tenant_id = new_tenant.id
-        
-        # 3. 核销卡密
-        code_obj.is_used = True
-        code_obj.used_by_tg_id = str(user_id)
-        code_obj.used_at = datetime.utcnow()
-        
-        await session.commit()
-        
-        # 4. 动态挂载拉起机器人
-        is_success = await bot_manager.mount_bot(tenant_id, token)
-        
-        if is_success:
+        if not res.get("ok"):
+            await session.rollback()
             await state.clear()
+            if res.get("reason") == "already_tenant":
+                return await message.answer(res["error"], reply_markup=build_tenant_keyboard(True))
+            return await message.answer(res.get("error", "❌ 激活失败，请联系管理员。"))
+
+        await session.commit()
+        await state.clear()
+
+        tenant_id = res["tenant_id"]
+        duration_days = res["duration_days"]
+        includes_special = res["includes_special"]
+
+        is_success = await bot_manager.mount_bot(tenant_id, token)
+        if is_success:
             privilege_text = "【克隆版 + 特价能量权限】" if includes_special else "【基础克隆版】"
             await message.answer(
                 f"🎉 <b>恭喜！您的代理专属机器人已激活并启动！</b>\n\n"
                 f"🎁 <b>开通版本</b>：{privilege_text}\n"
                 f"⏳ <b>有效期限</b>：{duration_days} 天\n\n"
                 "您现在已获得代理权限，请点击下方 /start 刷新菜单，进入【个人中心】或【特价设置】配置参数！",
-                parse_mode="HTML"
+                parse_mode="HTML",
             )
         else:
             await message.answer("⚠️ 账号已激活，但您的 Bot Token 验证失败，机器人未能启动。\n请确认 Token 是否正确，稍后在后台【机器设置】中修改。")
-            await state.clear()
-            
-    except Exception as e:
+    except IntegrityError:
         await session.rollback()
-        await message.answer(f"❌ 激活失败，系统发生错误：{str(e)}")
-        
+        await message.answer("❌ 该 Bot Token 已被其他账号绑定或您已是代理，请核实后重试。")
+    except Exception:
+        await session.rollback()
+        await message.answer("❌ 激活失败，系统发生错误，请稍后重试。")
+
 # =====================================================================
 # ✨ 新增模块 A：🛒 续费机器 (生成专业账单与去重偏移)
 # =====================================================================
 @tenant_router.message(StateFilter('*'), F.text == "🛒 续费机器")
 async def tenant_renew_bot_handler(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
     await state.clear()
-    
+
     sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
     clone_fee_str = getattr(sys_config, "clone_fee_config", "{}")
-    
+
     try:
         clone_data = json.loads(clone_fee_str)
     except Exception:
@@ -791,15 +718,10 @@ async def tenant_renew_bot_handler(message: Message, current_tenant: Tenant, ses
     if not is_open:
         return await message.answer("⚠️ <b>抱歉，目前系统暂停机器续费服务。</b>\n请稍后重试或联系母平台客服咨询。", parse_mode="HTML")
 
-    # 1. 计算剩余有效时间
     now = datetime.utcnow()
     expire_time = current_tenant.expire_time
-    if expire_time > now:
-        remaining_days = (expire_time - now).days
-    else:
-        remaining_days = 0
+    remaining_days = (expire_time - now).days if expire_time > now else 0
 
-    # 2. 提取并排序套餐
     clone_pkgs = {k: v for k, v in clone_data.items() if k != "_is_open"}
     sorted_clone = sorted(clone_pkgs.keys(), key=lambda x: int(x) if str(x).isdigit() else 0)
 
@@ -823,9 +745,12 @@ async def tenant_renew_bot_handler(message: Message, current_tenant: Tenant, ses
 
     await message.answer(text, reply_markup=kb_builder.as_markup(), parse_mode="HTML")
 
-# 拦截续费套餐点击，生成去重偏移账单
+# 拦截续费套餐点击，通过统一分配器生成独立 renew 续费账单 (D-02, F-13, F-15)
 @tenant_router.callback_query(F.data.startswith("tenant_renew:"))
 async def tenant_renew_pkg_callback(call: CallbackQuery, current_tenant: Tenant, session: AsyncSession):
+    from models import AsyncSessionLocal
+    from services.order_allocator import allocate_saas_order
+
     parts = call.data.split(":")
     if len(parts) != 2:
         return await call.answer()
@@ -862,71 +787,47 @@ async def tenant_renew_pkg_callback(call: CallbackQuery, current_tenant: Tenant,
 
     day_label = f"{day}天" if str(day).isdigit() else str(day)
 
-    # 🌟 核心容错与金额去重算法
+    alloc = await allocate_saas_order(
+        AsyncSessionLocal,
+        tg_user_id=call.from_user.id,
+        order_type="renew",
+        days=str(day),
+        base_price=base_price,
+    )
+    if not alloc.get("ok"):
+        return await call.answer(alloc.get("error", "❌ 续费账单生成失败。"), show_alert=True)
+
+    await call.answer()
+    final_price = alloc["price"]
+    master_wallet = alloc["master_address"]
+    order_id = alloc["order_id"]
+
+    text = (
+        "🧾 <b>续费订单确认</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🔖 <b>订单编号：</b> <code>#{order_id}</code>\n"
+        f"📦 <b>续费服务：</b> 机器授权 ({day_label})\n"
+        f"⏳ <b>有效时间：</b> 10 分钟\n\n"
+        "💳 <b>收款地址 (TRC20)：</b>\n"
+        f"<code>{master_wallet}</code>\n"
+        "<i>(👆 点击上方地址可一键复制)</i>\n\n"
+        "💰 <b>需支付精确金额 (仅支持 USDT-TRC20)：</b>\n"
+        f"<code>{final_price:.2f}</code> <b>USDT</b>\n"
+        "<i>(👆 点击上方数字可一键复制)</i>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "⚠️ <b>重要安全提醒：</b>\n"
+        "必须使用 <b>USDT-TRC20</b>，并<b>务必、一分不差地</b>支付上方显示的带小数点的精确金额！多付或少付均无法自动核销！\n\n"
+        "<i>链上确认后约 1 分钟自动为您延长主机器人授权天数。若订单超时请重新获取账单。</i>"
+    )
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ 关闭账单", callback_data="close_tenant_bill")]
+    ])
+
     try:
-        now = datetime.utcnow()
-        valid_time_limit = now - timedelta(minutes=10)
-
-        # 查询过去 10 分钟内 PENDING 的续费/开通订单防撞车
-        stmt = select(SaaSOrder.price).where(
-            SaaSOrder.status == 'PENDING',
-            SaaSOrder.created_at >= valid_time_limit
-        )
-        occupied_prices_scalars = await session.scalars(stmt)
-        occupied_prices = {
-            Decimal(str(p)).quantize(Decimal("0.01"))
-            for p in occupied_prices_scalars.all()
-        }
-
-        final_price = base_price.quantize(Decimal("0.01"))
-        while final_price in occupied_prices:
-            final_price += Decimal("0.01")
-
-        # 入库 (order_type 设为 clone，Batch 5 中将独立升级为 renew)
-        new_order = SaaSOrder(
-            tg_user_id=call.from_user.id,
-            order_type='clone',
-            days=str(day),
-            price=final_price,
-            status='PENDING'
-        )
-        session.add(new_order)
-        await session.commit()
-        await session.refresh(new_order)
-
-        await call.answer()
-
-        master_wallet = getattr(sys_config, "master_receive_address", "未配置全站收款地址")
-        text = (
-            "🧾 <b>续费订单确认</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"🔖 <b>订单编号：</b> <code>#{new_order.id}</code>\n"
-            f"📦 <b>续费服务：</b> 机器授权 ({day_label})\n"
-            f"⏳ <b>有效时间：</b> 10 分钟\n\n"
-            "💳 <b>收款地址 (TRC20)：</b>\n"
-            f"<code>{master_wallet}</code>\n"
-            "<i>(👆 点击上方地址可一键复制)</i>\n\n"
-            "💰 <b>需支付精确金额：</b>\n"
-            f"<code>{final_price:.2f}</code> <b>USDT</b> (或等额 TRX)\n"
-            "<i>(👆 点击上方数字可一键复制)</i>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "⚠️ <b>重要安全提醒：</b>\n"
-            "系统采用智能尾数识别，请<b>务必、一分不差地</b>支付上方显示的带小数点的精确金额！多付或少付均无法自动核销，且概不退还！\n\n"
-            "<i>支付完成后，系统将在 1 分钟内自动为您增加授权天数。若订单超时请重新获取账单。</i>"
-        )
-
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="❌ 关闭账单", callback_data="close_tenant_bill")]
-        ])
-
-        try:
-            await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-        except TelegramBadRequest:
-            pass
-
-    except Exception:
-        await session.rollback()
-        await call.answer("❌ 续费账单生成失败，系统数据库异常，请联系管理员！", show_alert=True)
+        await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    except TelegramBadRequest:
+        pass
 
 @tenant_router.callback_query(F.data == "close_tenant_bill")
 async def close_tenant_bill_handler(call: CallbackQuery):
@@ -943,22 +844,19 @@ async def close_tenant_bill_handler(call: CallbackQuery):
 @tenant_router.message(StateFilter('*'), F.text == "📊 账户流水")
 async def tenant_transactions_handler(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
     await state.clear()
-    
-    # 1. 抓取近期盈利订单 (成功售出的能量单，从中赚取了 tenant_markup)
+
     eo_stmt = select(EnergyOrder).where(
         EnergyOrder.tenant_id == current_tenant.id,
         EnergyOrder.status == 'SUCCESS',
         EnergyOrder.tenant_markup > 0
     ).order_by(EnergyOrder.created_at.desc()).limit(15)
     energy_orders = (await session.scalars(eo_stmt)).all()
-    
-    # 2. 抓取近期提现申请
+
     wo_stmt = select(WithdrawOrder).where(
         WithdrawOrder.tenant_id == current_tenant.id
     ).order_by(WithdrawOrder.created_at.desc()).limit(15)
     withdraw_orders = (await session.scalars(wo_stmt)).all()
-    
-    # 3. 内存聚合账本
+
     transactions = []
     for eo in energy_orders:
         transactions.append({
@@ -968,7 +866,7 @@ async def tenant_transactions_handler(message: Message, current_tenant: Tenant, 
             "status": "已入账",
             "detail": "散客购单抽水"
         })
-        
+
     status_map = {"PENDING": "⏳审核中", "PAID": "✅已打款", "REJECTED": "❌已驳回"}
     for wo in withdraw_orders:
         transactions.append({
@@ -978,40 +876,38 @@ async def tenant_transactions_handler(message: Message, current_tenant: Tenant, 
             "status": status_map.get(wo.status, wo.status),
             "detail": f"尾号 {wo.target_address[-4:] if wo.target_address else '未知'}"
         })
-        
-    # 按时间降序排序，取最新的 10 笔混合流水
+
     transactions.sort(key=lambda x: x["time"], reverse=True)
     top_txs = transactions[:10]
-    
+
     if not top_txs:
         return await message.answer("📊 <b>账户流水明细</b>\n━━━━━━━━━━━━━━━━━━\n📭 当前暂无任何资金变动流水记录。", parse_mode="HTML")
-        
+
     text = "📊 <b>近期账户流水明细 (Top 10)</b>\n━━━━━━━━━━━━━━━━━━\n"
     for tx in top_txs:
         t_str = tx["time"].strftime("%m-%d %H:%M")
         text += f"▪️ <b>{tx['type']}</b> | <code>{tx['amount']}</code> TRX\n"
         text += f"   🕒 {t_str} | {tx['status']} | {tx['detail']}\n\n"
-        
+
     text += "━━━━━━━━━━━━━━━━━━\n<i>注：账本仅按时间倒序展示最近发生的 10 笔重要资金变动。</i>"
-    
+
     await message.answer(text, parse_mode="HTML")
-    
+
 # =====================================================================
 # ✨ 新增模块 C：⚡ 开通特价 (增值功能插件购买流)
 # =====================================================================
 @tenant_router.message(StateFilter('*'), F.text == "⚡ 开通特价")
 async def tenant_special_feature_handler(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
     await state.clear()
-    
+
     sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
-    
-    # 💡 绝版保护后端防线：拦截通过点旧聊天记录按钮进来的无权限用户
+
     is_global_enabled = getattr(sys_config, "is_special_energy_global_enabled", True)
     is_active_vip = _tenant_has_active_vip(current_tenant)
-    
+
     if not is_global_enabled and not is_active_vip:
         return await message.answer("⚠️ <b>平台已关闭特价功能授权</b>\n您的专属特权已失效或未开通，无法访问此功能。", parse_mode="HTML")
-        
+
     spec_fee_str = getattr(sys_config, "special_auth_config", "{}")
 
     try:
@@ -1028,7 +924,7 @@ async def tenant_special_feature_handler(message: Message, current_tenant: Tenan
         return await message.answer("⚠️ <b>当前暂无可用的特价插件套餐数据，请联系母平台客服。</b>", parse_mode="HTML")
 
     now = datetime.utcnow()
-    expire_time = getattr(current_tenant, "special_expire_time", None) or current_tenant.expire_time
+    expire_time = getattr(current_tenant, "special_expire_time", None)
     if expire_time and expire_time > now:
         remaining_days = (expire_time - now).days
     else:
@@ -1037,9 +933,14 @@ async def tenant_special_feature_handler(message: Message, current_tenant: Tenan
     if current_tenant.has_special_energy_right and expire_time:
         status_text = (
             "✅ <b>当前状态：已开通</b>\n"
-            f"⏱ <b>当前到期时间：</b> \n<code>{expire_time.strftime('%Y-%m-%d %H:%M:%S')}</code>\n"
+            f"⏱ <b>特价插件到期时间：</b> \n<code>{expire_time.strftime('%Y-%m-%d %H:%M:%S')}</code>\n"
             f"⏳ <b>剩余有效天数：</b> <b>{remaining_days}</b> 天\n"
             "<i>(您可以继续购买以下套餐，延长或叠加您的特价特权服务)</i>"
+        )
+    elif current_tenant.has_special_energy_right:
+        status_text = (
+            "⏳ <b>当前状态：历史特权待核定</b>\n"
+            "<i>(您的历史特价插件到期时间正在核对，或可购买套餐立即续期)</i>"
         )
     else:
         status_text = "🔴 <b>当前状态：未开通</b>\n<i>(开通后您将获得极低拿货底价以及绝对静默的发货特权)</i>"
@@ -1060,9 +961,12 @@ async def tenant_special_feature_handler(message: Message, current_tenant: Tenan
 
     await message.answer(text, reply_markup=kb_builder.as_markup(), parse_mode="HTML")
 
-# 拦截插件购买套餐点击，生成去重偏移账单
+# 拦截插件购买套餐点击，通过统一分配器生成特价插件账单 (D-02, F-13, F-15)
 @tenant_router.callback_query(F.data.startswith("tenant_buy_plugin:special:"))
 async def tenant_buy_plugin_callback(call: CallbackQuery, current_tenant: Tenant, session: AsyncSession):
+    from models import AsyncSessionLocal
+    from services.order_allocator import allocate_saas_order
+
     parts = call.data.split(":")
     if len(parts) != 3:
         return await call.answer()
@@ -1099,68 +1003,47 @@ async def tenant_buy_plugin_callback(call: CallbackQuery, current_tenant: Tenant
 
     day_label = f"{day}天" if str(day).isdigit() else str(day)
 
+    alloc = await allocate_saas_order(
+        AsyncSessionLocal,
+        tg_user_id=call.from_user.id,
+        order_type="special",
+        days=str(day),
+        base_price=base_price,
+    )
+    if not alloc.get("ok"):
+        return await call.answer(alloc.get("error", "❌ 插件账单生成失败。"), show_alert=True)
+
+    await call.answer()
+    final_price = alloc["price"]
+    master_wallet = alloc["master_address"]
+    order_id = alloc["order_id"]
+
+    text = (
+        "🧾 <b>特价插件订单确认</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🔖 <b>订单编号：</b> <code>#{order_id}</code>\n"
+        f"📦 <b>开通服务：</b> 增值功能插件 ({day_label})\n"
+        f"⏳ <b>有效时间：</b> 10 分钟\n\n"
+        "💳 <b>收款地址 (TRC20)：</b>\n"
+        f"<code>{master_wallet}</code>\n"
+        "<i>(👆 点击上方地址可一键复制)</i>\n\n"
+        "💰 <b>需支付精确金额 (仅支持 USDT-TRC20)：</b>\n"
+        f"<code>{final_price:.2f}</code> <b>USDT</b>\n"
+        "<i>(👆 点击上方数字可一键复制)</i>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "⚠️ <b>重要安全提醒：</b>\n"
+        "必须使用 <b>USDT-TRC20</b>，并<b>务必、一分不差地</b>支付上方显示的带小数点的精确金额！\n\n"
+        "<i>链上确认后约 1 分钟自动为您激活/延长特价插件有效期。</i>"
+    )
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ 关闭账单", callback_data="close_tenant_bill")]
+    ])
+
     try:
-        now = datetime.utcnow()
-        valid_time_limit = now - timedelta(minutes=10)
-
-        stmt = select(SaaSOrder.price).where(
-            SaaSOrder.status == 'PENDING',
-            SaaSOrder.created_at >= valid_time_limit
-        )
-        occupied_prices_scalars = await session.scalars(stmt)
-        occupied_prices = {
-            Decimal(str(p)).quantize(Decimal("0.01"))
-            for p in occupied_prices_scalars.all()
-        }
-
-        final_price = base_price.quantize(Decimal("0.01"))
-        while final_price in occupied_prices:
-            final_price += Decimal("0.01")
-
-        new_order = SaaSOrder(
-            tg_user_id=call.from_user.id,
-            order_type='special',
-            days=str(day),
-            price=final_price,
-            status='PENDING'
-        )
-        session.add(new_order)
-        await session.commit()
-        await session.refresh(new_order)
-
-        await call.answer()
-
-        master_wallet = getattr(sys_config, "master_receive_address", "未配置全站收款地址")
-        text = (
-            "🧾 <b>特价插件订单确认</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"🔖 <b>订单编号：</b> <code>#{new_order.id}</code>\n"
-            f"📦 <b>开通服务：</b> 增值功能插件 ({day_label})\n"
-            f"⏳ <b>有效时间：</b> 10 分钟\n\n"
-            "💳 <b>收款地址 (TRC20)：</b>\n"
-            f"<code>{master_wallet}</code>\n"
-            "<i>(👆 点击上方地址可一键复制)</i>\n\n"
-            "💰 <b>需支付精确金额：</b>\n"
-            f"<code>{final_price:.2f}</code> <b>USDT</b> (或等额 TRX)\n"
-            "<i>(👆 点击上方数字可一键复制)</i>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "⚠️ <b>重要安全提醒：</b>\n"
-            "系统采用智能尾数识别，请<b>务必、一分不差地</b>支付上方显示的带小数点的精确金额！\n\n"
-            "<i>支付完成后，系统将在 1 分钟内自动为您激活特价功能特权。</i>"
-        )
-
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="❌ 关闭账单", callback_data="close_tenant_bill")]
-        ])
-
-        try:
-            await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-        except TelegramBadRequest:
-            pass
-
-    except Exception:
-        await session.rollback()
-        await call.answer("❌ 插件账单生成失败，系统数据库异常，请联系管理员！", show_alert=True)
+        await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    except TelegramBadRequest:
+        pass
 
 
 async def _ensure_special_settings_permission(session: AsyncSession, current_tenant: Tenant) -> tuple[bool, str]:

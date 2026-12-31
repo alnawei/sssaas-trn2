@@ -134,7 +134,8 @@ class MicroDepositOrder(Base):
     __tablename__ = 'micro_deposit_orders'
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     tenant_id = Column(Integer, nullable=False)
-    user_id = Column(BigInteger, nullable=False)
+    user_id = Column(BigInteger, nullable=True)
+    order_scope = Column(String(24), nullable=False, default='USER_BALANCE')
     base_amount = Column(Integer, nullable=False)
     fractional_amount = Column(Numeric(4, 3), nullable=False)
     expected_amount = Column(Numeric(10, 3), nullable=False)

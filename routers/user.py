@@ -23,49 +23,10 @@ from keyboards.reply import build_user_main_keyboard
 from sqlalchemy import select, desc, text
 from tron_scanner import handle_balance_purchase
 from tron_utils import is_valid_tron_address
-import re  # 👈 追加这行：导入正则表达式模块
 import logging
+import re
 from sqlalchemy import text
-import traceback
 
-async def acquire_mysql_lock(session: AsyncSession, lock_name: str, timeout: int = 3) -> bool:
-    """
-    高并发 MySQL 悲观锁获取引擎 (SRE 级防抖版)
-    """
-    try:
-        result = await session.execute(
-            text("SELECT GET_LOCK(:name, :timeout)"), 
-            {"name": lock_name, "timeout": timeout}
-        )
-        is_acquired = result.scalar() == 1
-        if is_acquired:
-            logging.info(f"🔒 [MySQL Lock] 成功获取底层防撞锁: {lock_name}")
-        else:
-            logging.warning(f"⚠️ [MySQL Lock] 获取锁失败(被其他排队进程占用): {lock_name}")
-        return is_acquired
-    except Exception as e:
-        logging.error(f"❌ [MySQL Lock] 获取锁时发生致命异常: {e}")
-        return False
-
-
-async def release_mysql_lock(session: AsyncSession, lock_name: str) -> None:
-    """
-    高并发 MySQL 悲观锁释放引擎 (SRE 级探针版)
-    """
-    try:
-        result = await session.execute(
-            text("SELECT RELEASE_LOCK(:name)"), 
-            {"name": lock_name}
-        )
-        res = result.scalar()
-        if res == 1:
-            logging.info(f"🔓 [MySQL Lock] 成功释放底层防撞锁: {lock_name}")
-        elif res == 0:
-            logging.error(f"🚨 [MySQL Lock 严重泄漏] 释放失败：当前连接未持有该锁！(大概率是因为在 commit/rollback 后调用导致连接回池): {lock_name}")
-        else:
-            logging.warning(f"⚠️ [MySQL Lock] 释放失败：该锁不存在: {lock_name}")
-    except Exception as e:
-        logging.error(f"❌ [MySQL Lock] 释放锁时发生异常: {e}")
 
 
 # =========================================================
@@ -574,65 +535,49 @@ def get_user_router() -> Router:
         except Exception:
             return await call.answer("❌ 套餐价格配置异常，请联系管理员。", show_alert=True)
 
+        from models import AsyncSessionLocal
+        from services.order_allocator import allocate_saas_order
+
         day_label = f"{day}天" if str(day).isdigit() else str(day)
 
+        alloc = await allocate_saas_order(
+            AsyncSessionLocal,
+            tg_user_id=call.from_user.id,
+            order_type=pkg_type,
+            days=str(day),
+            base_price=base_usdt_price,
+        )
+        if not alloc.get("ok"):
+            return await call.answer(alloc.get("error", "❌ 订单创建失败，请稍后重试。"), show_alert=True)
+
+        final_usdt_amount = alloc["price"]
+        master_address = alloc["master_address"]
+        reuse_tip = "\nℹ️ <i>已为您复用当前有效待支付订单。</i>" if alloc.get("reused") else ""
+
+        cashier_text = (
+            f"💵 <b>授权开通收银台 (USDT-TRC20)</b>\n\n"
+            f"📋 <b>订单商品</b>：🤖 {pkg_name} ({day_label})\n"
+            f"➖➖➖➖➖➖➖➖➖➖\n"
+            f"💰 <b>请转账确切的 USDT 金额（必须包含尾数）：</b>\n"
+            f"👉 <code>{final_usdt_amount}</code> <b>USDT</b>\n\n"
+            f"📥 <b>官方 TRC20 收款地址：</b>\n"
+            f"👉 <code>{master_address}</code>\n"
+            f"➖➖➖➖➖➖➖➖➖➖\n"
+            f"⚠️ <b>防掉单警告：</b>\n"
+            f"必须使用 <b>TRC20</b> 网络，且必须转入带有小数点后的<b>精确金额</b>！转错金额将无法自动到账！\n\n"
+            f"<i>⚡️ 链上确认入账后约 1 分钟，系统将为您下发激活授权凭证，您即可一键兑换开通机器人！</i>"
+            f"{reuse_tip}"
+        )
+
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 返回套餐列表", callback_data=f"saas_menu:{pkg_type}")]
+        ])
+
         try:
-            if not sys_config or not sys_config.master_receive_address:
-                await call.answer("❌ 平台未配置收款地址，请联系管理员！", show_alert=True)
-                return
-
-            master_address = sys_config.master_receive_address
-
-            # 高并发防撞单：USDT 尾数碰撞拦截 (Batch 4 将升级为统一加锁分配器)
-            pending_stmt = select(SaaSOrder.price).where(
-                SaaSOrder.status == "PENDING",
-                SaaSOrder.created_at >= datetime.utcnow() - timedelta(minutes=10),
-            )
-            pending_res = await session.execute(pending_stmt)
-            used_prices = {Decimal(str(row[0])).quantize(Decimal("0.01")) for row in pending_res.all()}
-
-            final_usdt_amount = base_usdt_price.quantize(Decimal("0.01"))
-            for i in range(0, 100):
-                step_amount = (base_usdt_price + Decimal("0.01") * i).quantize(Decimal("0.01"))
-                if step_amount not in used_prices:
-                    final_usdt_amount = step_amount
-                    break
-
-            new_saas_order = SaaSOrder(
-                tg_user_id=call.from_user.id,
-                order_type=pkg_type,
-                days=str(day),
-                price=final_usdt_amount,
-                status="PENDING",
-            )
-            session.add(new_saas_order)
-            await session.commit()
-
-            cashier_text = (
-                f"💵 <b>授权开通收银台 (USDT-TRC20)</b>\n\n"
-                f"📋 <b>订单商品</b>：🤖 {pkg_name} ({day_label})\n"
-                f"➖➖➖➖➖➖➖➖➖➖\n"
-                f"💰 <b>请转账确切的 USDT 金额（必须包含尾数）：</b>\n"
-                f"👉 <code>{final_usdt_amount}</code> <b>USDT</b>\n\n"
-                f"📥 <b>官方 TRC20 收款地址：</b>\n"
-                f"👉 <code>{master_address}</code>\n"
-                f"➖➖➖➖➖➖➖➖➖➖\n"
-                f"⚠️ <b>防掉单警告：</b>\n"
-                f"必须使用 <b>TRC20</b> 网络，且必须转入带有小数点后的<b>精确金额</b>！转错金额将无法自动到账！\n\n"
-                f"<i>⚡️ 链上确认入账后，系统将为您下发激活授权凭证，您即可一键兑换开通机器人！</i>"
-            )
-
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔙 返回套餐列表", callback_data=f"saas_menu:{pkg_type}")]
-            ])
-
             await call.message.edit_text(cashier_text, reply_markup=kb, parse_mode="HTML")
-            await call.answer()
-
-        except Exception as err:
-            await session.rollback()
-            logging.error("❌ [User] 创建 SaaS 订单失败: %s", err, exc_info=True)
-            await call.answer("❌ 系统异常，订单创建失败，请稍后重试。", show_alert=True)
+        except TelegramBadRequest:
+            pass
+        await call.answer()
 
     # 4. 底部键盘：商业赚钱模式介绍
     @router.message(StateFilter('*'), F.text == "📖 商业赚钱模式介绍")
@@ -1379,125 +1324,57 @@ def get_user_router() -> Router:
         await callback.answer("🗑️ 地址已成功删除！")
         # 5. 智能尾数生成算法：支持高并发下 2位 到 3位 精度无缝切换 (严格对齐 models.py.MicroDepositOrder)
     async def generate_tail_order(message: Message, tg_user, base_amount: int, current_tenant, session: AsyncSession):
-        """核心机制：生成带微小尾数的充值订单"""
-        lock_name = f"micro_deposit_tail:{base_amount}"
-        lock_acquired = await acquire_mysql_lock(session, lock_name)
-        if not lock_acquired:
-            await message.edit_text("❌ 当前充值通道繁忙，请稍后重试。")
-            return
+        """核心机制：通过独立物理连接锁分配 C 端微小尾数充值订单 (修复 F-13、F-15)"""
+        from models import AsyncSessionLocal
+        from services.order_allocator import allocate_micro_deposit_order
 
-        try:
-            # 1. 检查系统配置
-            config_stmt = select(SystemConfig).where(SystemConfig.id == 1)
-            system_config = (await session.execute(config_stmt)).scalar_one_or_none()
-            if not system_config or not system_config.master_receive_address:
-                await message.edit_text("❌ 系统暂未配置全局收款地址，请联系管理员。")
-                return
-            master_address = system_config.master_receive_address
-
-            now_time = datetime.utcnow()
-            expire_time = now_time + timedelta(minutes=10)
-            fractional_val = None
-            expected_amount = None
-            is_three_digits = False
-
-            # 2. 尝试生成 2 位小数尾数 (最高并发 99)
-            for _ in range(40):
-                tail_int = random.randint(1, 99)
-                test_fractional = Decimal(f"0.{tail_int:02d}")
-                test_expected = Decimal(str(base_amount)) + test_fractional
-                stmt = select(MicroDepositOrder).where(
-                    MicroDepositOrder.expected_amount == test_expected,
-                    MicroDepositOrder.status == "PENDING",
-                    MicroDepositOrder.expired_at > now_time
-                )
-                existing = (await session.execute(stmt)).scalar_one_or_none()
-                if not existing:
-                    fractional_val = test_fractional
-                    expected_amount = test_expected
-                    break
-
-            # 3. 降级：尝试生成 3 位小数尾数 (最高并发 900)
-            if not fractional_val:
-                is_three_digits = True
-                for _ in range(50):
-                    tail_int = random.randint(1, 999)
-                    if tail_int % 10 == 0:  # 排除末尾是0的，防止和2位小数混淆
-                        continue
-                    test_fractional = Decimal(f"0.{tail_int:03d}")
-                    test_expected = Decimal(str(base_amount)) + test_fractional
-                    stmt = select(MicroDepositOrder).where(
-                        MicroDepositOrder.expected_amount == test_expected,
-                        MicroDepositOrder.status == "PENDING",
-                        MicroDepositOrder.expired_at > now_time
-                    )
-                    existing = (await session.execute(stmt)).scalar_one_or_none()
-                    if not existing:
-                        fractional_val = test_fractional
-                        expected_amount = test_expected
-                        break
-
-            if not fractional_val:
-                await message.edit_text("❌ 当前充值通道极其繁忙，请稍后或更换金额重试。")
-                return
-
-            # 4. 精准锁定并建立散客档案
-            user_record = await session.scalar(
-                select(User).where(User.tenant_id == current_tenant.id, User.tg_user_id == tg_user.id)
-            )
-            if not user_record:
-                # 极端情况兜底：防空指针，强制建档
-                user_record = User(
-                    tenant_id=current_tenant.id,
-                    tg_user_id=tg_user.id,
-                    tg_first_name=tg_user.first_name[:120] if tg_user.first_name else "Unknown",
-                    balance=Decimal('0.00'),
-                    total_orders=0,
-                    total_spent_trx=Decimal('0.00')
-                )
-                session.add(user_record)
-                await session.flush()  # 强行刷盘，提前拿到自增主键
-            
-            real_user_id = user_record.id
-
-            # 5. 组装并落库带有真实散户 ID 的充值订单
-            new_order = MicroDepositOrder(
+        user_record = await session.scalar(
+            select(User).where(User.tenant_id == current_tenant.id, User.tg_user_id == tg_user.id)
+        )
+        if not user_record:
+            user_record = User(
                 tenant_id=current_tenant.id,
-                user_id=real_user_id,     # 👈 绝对不为空！精准绑定
-                base_amount=Decimal(str(base_amount)),
-                fractional_amount=fractional_val,
-                expected_amount=expected_amount,
-                status="PENDING",
-                expired_at=expire_time
+                tg_user_id=tg_user.id,
+                tg_first_name=tg_user.first_name[:120] if tg_user.first_name else "Unknown",
+                balance=Decimal("0.00"),
+                total_orders=0,
+                total_spent_trx=Decimal("0.00"),
             )
-            session.add(new_order)
-            await release_mysql_lock(session, lock_name)
+            session.add(user_record)
             await session.commit()
-            
-            # 6. 渲染标准收银台卡片
-            amount_display = f"{expected_amount:.2f}" if not is_three_digits else f"{expected_amount:.3f}"
-            invoice_text = (
-                "✅ <b>专属充值订单已生成！</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "🚨 <b>⚠️ 核心安全警告（非常重要）：</b>\n"
-                "系统采用智能尾数识别记账，请务必<b>【一分不差】</b>地转账下方带有小数点的精确金额！\n"
-                "多付、少付、抹零、或者自行凑整均会导致资金丢失且无法自动到账！\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "💰 <b>需转账精确金额：</b>\n"
-                f"<code>{amount_display}</code> TRX 👈 <i>(点击数字自动复制)</i>\n\n"
-                "📥 <b>充值收款地址：</b>\n"
-                f"<code>{master_address}</code> 👈 <i>(点击地址自动复制)</i>\n\n"
-                "⏱ <i>本订单有效期仅 <b>10 分钟</b>，请抓紧时间支付。转账后 1-3 分钟内智能合约自动为您核销并增加余额。</i>"
-            )
-            await message.edit_text(invoice_text, parse_mode="HTML")
+            await session.refresh(user_record)
 
-        except Exception as e:
-            # 🛡️ 终极全局异常兜底：无论哪一步报错，全额回滚，并且不吞没报错信息
-            await release_mysql_lock(session, lock_name)
-            await session.rollback()
-            import traceback
-            traceback.print_exc()  # 打印报错到后台终端，方便查 Bug
-            await message.edit_text("❌ 充值订单生成失败，请联系客服。")
+        alloc = await allocate_micro_deposit_order(
+            AsyncSessionLocal,
+            tenant_id=current_tenant.id,
+            user_id=user_record.id,
+            order_scope="USER_BALANCE",
+            base_amount=base_amount,
+        )
+        if not alloc.get("ok"):
+            await message.edit_text(alloc.get("error", "❌ 充值订单生成失败，请联系客服。"))
             return
-            
+
+        expected_amount = alloc["expected_amount"]
+        is_three_digits = alloc["is_three_digits"]
+        master_address = alloc["master_address"]
+        amount_display = f"{expected_amount:.2f}" if not is_three_digits else f"{expected_amount:.3f}"
+        reuse_tip = "\nℹ️ <i>已为您复用当前有效待支付订单。</i>" if alloc.get("reused") else ""
+
+        invoice_text = (
+            "✅ <b>专属充值订单已生成！</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "🚨 <b>⚠️ 核心安全警告（非常重要）：</b>\n"
+            "系统采用智能尾数识别记账，请务必<b>【一分不差】</b>地转账下方带有小数点的精确金额！\n"
+            "多付、少付、抹零、或者自行凑整均会导致资金丢失且无法自动到账！\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "💰 <b>需转账精确金额：</b>\n"
+            f"<code>{amount_display}</code> TRX 👈 <i>(点击数字自动复制)</i>\n\n"
+            "📥 <b>充值收款地址：</b>\n"
+            f"<code>{master_address}</code> 👈 <i>(点击地址自动复制)</i>\n\n"
+            "⏱ <i>本订单有效期仅 <b>10 分钟</b>，请抓紧时间支付。链上确认后约 1 分钟自动为您核销并增加余额。</i>"
+            f"{reuse_tip}"
+        )
+        await message.edit_text(invoice_text, parse_mode="HTML")
+
     return router

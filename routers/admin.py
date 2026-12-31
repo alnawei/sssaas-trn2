@@ -1367,84 +1367,69 @@ async def fetch_pending_withdraw(call: CallbackQuery, session: AsyncSession):
         ])
         await call.message.answer(text, reply_markup=kb, parse_mode="HTML")
 
-# ----------------- ⚖️ 提现审核与自动平账核心回调 -----------------
+# ----------------- ⚖️ 提现审核与自动平账核心回调 (FOR UPDATE 行锁 + 原子退款，修复 F-10) -----------------
 @admin_router.callback_query(F.data.startswith("admin_wd_action:"))
 async def handle_withdraw_action(call: CallbackQuery, session: AsyncSession):
-    # 解析意图与订单 ID
+    from services.order_allocator import process_withdraw_decision_atomic
+
     parts = call.data.split(":")
+    if len(parts) != 3 or not parts[2].isdigit():
+        return await call.answer("❌ 参数非法。", show_alert=True)
     action = parts[1]
     order_id = int(parts[2])
-    
-    # 1. 开启数据库锁定查询该订单
-    order = await session.get(WithdrawOrder, order_id)
-    if not order:
-        return await call.answer("❌ 找不到该提现工单，可能已被物理删除。", show_alert=True)
-        
-    if order.status != 'PENDING':
-        return await call.answer(f"⚠️ 拦截操作：该工单已被处理 (当前状态: {order.status})，请勿重复点击！", show_alert=True)
-        
-    # 查询对应的租户记录
-    tenant = await session.get(Tenant, order.tenant_id)
-    if not tenant:
-        return await call.answer("❌ 数据异常：找不到申请该提现的代理账户记录。", show_alert=True)
-        
+
     try:
-        # ================= 动作 A：确认已打款 =================
-        if action == "approve":
-            order.status = 'PAID'
-            order.handled_at = datetime.utcnow()
-            await session.commit()
-            
-            # 编辑原卡片为已完成状态
-            await call.message.edit_text(
-                f"✅ <b>工单 #{order.id} 已标记为打款完成。</b>\n"
-                f"💸 已提现：<b>{format_amount(order.amount)}</b> TRX", 
-                parse_mode="HTML"
-            )
-            
-            # 异步发送 TG 成功通知至租户
-            notice = (
-                f"🎉 <b>提现到账通知</b>\n\n"
-                f"您提现的 <code>{format_amount(order.amount)}</code> TRX 已由财务打款至您的波场地址，请注意查收！"
-            )
-            try:
-                await call.bot.send_message(chat_id=tenant.owner_tg_id, text=notice, parse_mode="HTML")
-            except Exception:
-                pass  # 防御网络异常导致的回滚
-
-        # ================= 动作 B：驳回并原路退回 =================
-        elif action == "reject":
-            order.status = 'REJECTED'
-            order.handled_at = datetime.utcnow()
-            
-            # 💡 核心平账机制：将金额以 Decimal 高精度原路退回租户的 profit_balance
-            tenant.profit_balance = tenant.profit_balance + order.amount
-            await session.commit()
-            
-            # 编辑原卡片为驳回状态
-            await call.message.edit_text(
-                f"❌ <b>工单 #{order.id} 已驳回，资金已退回租户余额。</b>\n"
-                f"💰 驳回金额：<b>{format_amount(order.amount)}</b> TRX", 
-                parse_mode="HTML"
-            )
-            
-            # 异步发送 TG 失败退款通知至租户
-            notice = (
-                f"⚠️ <b>提现驳回通知</b>\n\n"
-                f"您提现的 <code>{format_amount(order.amount)}</code> TRX 申请未通过。\n"
-                f"<i>可能原因：提现地址存在风险、余额对账不平或网络异常。</i>\n\n"
-                f"资金已全额原路退回至您的获利余额！"
-            )
-            try:
-                await call.bot.send_message(chat_id=tenant.owner_tg_id, text=notice, parse_mode="HTML")
-            except Exception:
-                pass
-
-        await call.answer()
-
+        res = await process_withdraw_decision_atomic(session, order_id=order_id, action=action)
+        if not res.get("ok"):
+            await session.rollback()
+            return await call.answer(res.get("error", "❌ 处理失败。"), show_alert=True)
+        await session.commit()
     except Exception as e:
         await session.rollback()
-        await call.answer(f"❌ 数据库执行事务错误: {str(e)}", show_alert=True)
+        logging.error("❌ [Admin] 提现审核订单 #%s 提交异常: %s", order_id, e, exc_info=True)
+        return await call.answer("❌ 数据库执行事务错误，已安全回滚。", show_alert=True)
+
+    amount = res["amount"]
+    owner_tg_id = res["owner_tg_id"]
+
+    if action == "approve":
+        try:
+            await call.message.edit_text(
+                f"✅ <b>工单 #{order_id} 已标记为打款完成。</b>\n"
+                f"💸 已提现：<b>{format_amount(amount)}</b> TRX",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        notice = (
+            f"🎉 <b>提现到账通知</b>\n\n"
+            f"您提现的 <code>{format_amount(amount)}</code> TRX 已由财务打款至您的波场地址，请注意查收！"
+        )
+        try:
+            await call.bot.send_message(chat_id=owner_tg_id, text=notice, parse_mode="HTML")
+        except Exception:
+            pass
+    else:
+        try:
+            await call.message.edit_text(
+                f"❌ <b>工单 #{order_id} 已驳回，资金已退回租户余额。</b>\n"
+                f"💰 驳回金额：<b>{format_amount(amount)}</b> TRX",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        notice = (
+            f"⚠️ <b>提现驳回通知</b>\n\n"
+            f"您提现的 <code>{format_amount(amount)}</code> TRX 申请未通过。\n"
+            f"<i>可能原因：提现地址存在风险、余额对账不平或网络异常。</i>\n\n"
+            f"资金已全额原路退回至您的获利余额！"
+        )
+        try:
+            await call.bot.send_message(chat_id=owner_tg_id, text=notice, parse_mode="HTML")
+        except Exception:
+            pass
+
+    await call.answer()
     
 
 # ----------------- 🧾 发货人工确认大厅 -----------------

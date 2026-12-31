@@ -120,7 +120,8 @@ CREATE TABLE `user_receive_addresses` (
 CREATE TABLE `micro_deposit_orders` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
   `tenant_id` int(11) NOT NULL,
-  `user_id` bigint(20) NOT NULL,
+  `user_id` bigint(20) DEFAULT NULL,
+  `order_scope` varchar(24) NOT NULL DEFAULT 'USER_BALANCE' COMMENT '充值归属: USER_BALANCE/TENANT_DEPOSIT',
   `base_amount` int(11) NOT NULL,
   `fractional_amount` decimal(4,3) NOT NULL,
   `expected_amount` decimal(10,3) NOT NULL,
@@ -130,6 +131,7 @@ CREATE TABLE `micro_deposit_orders` (
   `expired_at` datetime NOT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_micro_deposit_status_amount` (`status`,`expected_amount`),
+  KEY `idx_micro_deposit_scope_status` (`order_scope`,`status`,`expired_at`),
   KEY `idx_micro_deposit_expired_at` (`expired_at`),
   KEY `idx_micro_deposit_created_at` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
