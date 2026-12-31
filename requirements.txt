@@ -1,0 +1,19 @@
+# 核心电报机器人框架 (Aiogram 3.x)
+aiogram>=3.4.0
+
+# 异步 HTTP 请求库 (用于波场扫块与 Netts 接口)
+aiohttp>=3.9.0
+
+# 数据库 ORM 与异步 MySQL 驱动
+SQLAlchemy>=2.0.25
+aiomysql>=0.2.0
+PyMySQL>=1.1.0
+
+# 🛡️ 现代 MySQL 8.0 数据库安全登录依赖
+cryptography>=42.0.0
+
+# 🛡️ Redis 异步驱动 (用于高并发防刷限流与 FSM 无损重启)
+redis>=5.0.1
+
+# ⏱️ 定时任务调度器 (用于清理僵尸租户与废弃订单)
+APScheduler>=3.10.4
