@@ -1,38 +1,34 @@
 # routers/tenant.py
-import datetime
-import random
 import json
+import logging
+from datetime import datetime, timedelta
 from decimal import Decimal
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.filters import Command, StateFilter  # 👈 新增 StateFilter
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import update, select, text
+from sqlalchemy import update, select
 from aiogram.exceptions import TelegramBadRequest
 from filters.role import RoleFilter
 from keyboards.reply import build_tenant_keyboard
 from bot_manager import bot_manager
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from datetime import datetime, timedelta
 from models import Tenant, WithdrawOrder, SystemConfig, ActivationCode, EnergyOrder, SaaSOrder, MicroDepositOrder, User
 from tron_utils import is_valid_tron_address
-
-
-# ==================== 0. 工具函数 ====================
-def format_amount(amount):
-    """消除多余的零：1.500000 -> 1.5, 1.000000 -> 1"""
-    if amount is None:
-        return "0"
-    s = f"{float(amount):.2f}"
-    return s.rstrip('0').rstrip('.') if '.' in s else s
+from utils.validators import format_amount, parse_money, validate_bot_token
 
 
 # ==================== 1. 租户管理路由 (给老租户用) ====================
 tenant_router = Router(name="tenant_router")
 tenant_router.message.filter(RoleFilter(["tenant"]))
 tenant_router.callback_query.filter(RoleFilter(["tenant"]))
+
+@tenant_router.message(StateFilter('*'), Command("cancel"))
+async def tenant_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("✅ 当前操作已取消。")
 
 @tenant_router.message(StateFilter('*'), Command("start"))
 async def tenant_start(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
@@ -299,70 +295,89 @@ async def process_withdraw_amount(message: Message, state: FSMContext, current_t
     if message.text.strip().lower() == "/cancel":
         await state.clear()
         return await message.answer("✅ 操作已取消。")
-        
-    # 🛡️ 防呆 2：防 SQL Decimal 溢出攻击与恶意负数攻击
-    if len(message.text.strip()) > 12:
-        return await message.answer("❌ 输入的金额过大，请重新输入：")
-        
+
+    # 🛡️ 防呆 2：严防 NaN/Infinity/1e100/超精度零金额提现攻击 (修复 F-21、NEW-07)
     try:
-        amount = Decimal(message.text.strip())
-        if amount <= 0: raise ValueError
-    except Exception:
-        return await message.answer("❌ 金额格式错误，请输入大于 0 的有效数字：")
-        
+        amount = parse_money(
+            message.text,
+            allow_zero=False,
+            max_decimals=6,
+            max_value=Decimal("100000000"),
+            min_value=Decimal("0.01"),
+        )
+    except ValueError:
+        return await message.answer("❌ 金额格式错误！请输入大于等于 0.01 且最多 6 位小数的有效正数：")
+
     sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
-    min_withdraw = Decimal(str(sys_config.min_withdraw_amount or 100.0))
-    
-    if amount < min_withdraw:
-        return await message.answer(f"❌ 提现金额不可低于 {format_amount(min_withdraw)} TRX，请重新输入：")
-        
-    if amount > current_tenant.profit_balance:
-        return await message.answer(f"❌ 您的可提现获利余额不足（仅有 {format_amount(current_tenant.profit_balance)} TRX），请重新输入：")
-        
+    min_withdraw_cfg = Decimal(str(getattr(sys_config, "min_withdraw_amount", 100.0) or 0))
+    effective_min = max(min_withdraw_cfg, Decimal("0.01"))
+
+    if amount < effective_min:
+        return await message.answer(f"❌ 提现金额不可低于 {format_amount(effective_min)} TRX，请重新输入：")
+
     try:
-        # a. 开启强一致性事务扣减余额 (采用 Update 原子锁，绝对防止高并发将利润扣成负数)
+        # 实时行锁校验最新提现地址与可提现利润余额，防止提现地址被清空导致写入空地址 (NEW-07)
+        fresh_tenant = await session.scalar(
+            select(Tenant)
+            .where(Tenant.id == current_tenant.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if not fresh_tenant:
+            await session.rollback()
+            await state.clear()
+            return await message.answer("❌ 租户账户状态异常，请联系平台管理员。")
+
+        withdraw_addr = (fresh_tenant.withdraw_address or "").strip()
+        if not withdraw_addr or not is_valid_tron_address(withdraw_addr):
+            await session.rollback()
+            await state.clear()
+            return await message.answer("⚠️ 您尚未绑定有效的波场提现地址，请先在【⚙️ 机器设置】中绑定后再申请提现。")
+
+        if Decimal(str(fresh_tenant.profit_balance or 0)) < amount:
+            await session.rollback()
+            return await message.answer(
+                f"❌ 您的可提现获利余额不足（仅有 {format_amount(fresh_tenant.profit_balance)} TRX），请重新输入："
+            )
+
         stmt = (
             update(Tenant)
             .where(Tenant.id == current_tenant.id, Tenant.profit_balance >= amount)
             .values(profit_balance=Tenant.profit_balance - amount)
         )
         result = await session.execute(stmt)
-        
         if result.rowcount == 0:
+            await session.rollback()
             await state.clear()
             return await message.answer("❌ 提现失败：系统繁忙或您的余额已被变动，请稍后重试！")
-            
-        # b. 创建提现工单记录至 withdraw_orders 表
+
         withdraw_order = WithdrawOrder(
             tenant_id=current_tenant.id,
             amount=amount,
-            target_address=current_tenant.withdraw_address,
-            status='PENDING'
+            target_address=withdraw_addr,
+            status="PENDING",
         )
         session.add(withdraw_order)
         await session.commit()
-        
         await state.clear()
-        
-        # c. 提示租户
+
         await message.answer(
-            f"✅ <b>提现工单已成功提交！</b>\n\n"
+            "✅ <b>提现工单已成功提交！</b>\n\n"
             f"💸 申请金额：<b>{format_amount(amount)}</b> TRX\n"
-            f"📥 收款地址：<code>{current_tenant.withdraw_address}</code>\n"
-            f"⏳ 当前状态：<code>待系统审核打款</code>\n\n"
-            f"<i>财务人员将在 24 小时内完成链上核对与人工打款，请耐心等待。</i>",
-            parse_mode="HTML"
+            f"📥 收款地址：<code>{withdraw_addr}</code>\n"
+            "⏳ 当前状态：<code>待系统审核打款</code>\n\n"
+            "<i>财务人员将在 24 小时内完成链上核对与人工打款，请耐心等待。</i>",
+            parse_mode="HTML",
         )
-        
-        # d. 💡 向超管预警
+
         admin_tg_id = getattr(sys_config, "super_admin_tg_id", None)
         if admin_tg_id:
             alert_msg = (
-                f"🚨 <b>【新的代理利润提现申请预警】</b>\n\n"
+                "🚨 <b>【新的代理利润提现申请预警】</b>\n\n"
                 f"🏢 <b>租户 ID</b>：#{current_tenant.id}\n"
                 f"💰 <b>提现金额</b>：<code>{format_amount(amount)}</code> TRX\n"
-                f"🔗 <b>收款地址</b>：<code>{current_tenant.withdraw_address}</code>\n\n"
-                f"⚠️ 请大老板核对财务后，手动向该地址转账，并在超管面板标记为已打款！"
+                f"🔗 <b>收款地址</b>：<code>{withdraw_addr}</code>\n\n"
+                "⚠️ 请大老板核对财务后，手动向该地址转账，并在超管面板标记为已打款！"
             )
             try:
                 await message.bot.send_message(chat_id=admin_tg_id, text=alert_msg, parse_mode="HTML")
@@ -371,7 +386,8 @@ async def process_withdraw_amount(message: Message, state: FSMContext, current_t
 
     except Exception as e:
         await session.rollback()
-        await message.answer(f"❌ 提现系统异常，资金已安全回滚：{str(e)}")
+        logging.error("❌ [Tenant] 提现提交异常 (tenant #%s): %s", current_tenant.id, e, exc_info=True)
+        await message.answer("❌ 提现系统异常，资金已安全回滚，请稍后重试。")
 
 # ----------------- 【第二阶段】机器人设置、加价设置与提现地址 -----------------
 
@@ -426,38 +442,32 @@ async def trigger_set_withdraw_addr(call: CallbackQuery, state: FSMContext):
 # 3. 🌟【核心修复】拦截用户的地址输入，处理数据库逻辑与容错
 @tenant_router.message(TenantSettingsFSM.wait_withdraw_address)
 async def process_set_withdraw_addr(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
-    # 防呆 1：如果用户发来的不是纯文本（比如发了图片/贴纸），阻止报错
     if not message.text:
         return await message.answer("❌ 请输入有效的文本格式地址！")
 
-    if message.text.strip() == "/cancel":
+    if message.text.strip().lower() == "/cancel":
         await state.clear()
         return await message.answer("✅ 操作已取消。")
-        
+
     addr = message.text.strip()
-    
-    # 防呆 2：基础格式校验
     if not is_valid_tron_address(addr):
         return await message.answer("❌ 地址格式不正确！必须是以大写 T 开头的 34 位波场地址。请重新输入：")
-        
-    # 防呆 3：严密的数据库容错，防止静默崩溃石沉大海
+
     try:
         await session.execute(
             update(Tenant).where(Tenant.id == current_tenant.id).values(withdraw_address=addr)
         )
         await session.commit()
-        
-        # 只有在数据库 commit 成功后，才清除状态机并反馈
+        current_tenant.withdraw_address = addr
         await state.clear()
         await message.answer(
-            f"✅ <b>提现地址设置成功！</b>\n\n您当前的提现收款地址已更新为：\n<code>{addr}</code>", 
-            parse_mode="HTML"
+            f"✅ <b>提现地址设置成功！</b>\n\n您当前的提现收款地址已更新为：\n<code>{addr}</code>",
+            parse_mode="HTML",
         )
-        
     except Exception as e:
-        # 捕捉异常并回滚，给用户明确的红字警告
         await session.rollback()
-        await message.answer(f"❌ 设置失败，发生数据库系统异常，请联系母平台超管！\n错误日志：{str(e)}")
+        logging.error("❌ [Tenant] 设置提现地址失败 (tenant #%s): %s", current_tenant.id, e, exc_info=True)
+        await message.answer("❌ 设置失败，发生系统异常，请稍后重试或联系母平台超管。")
         await state.clear()
 
 
@@ -465,47 +475,94 @@ async def process_set_withdraw_addr(message: Message, current_tenant: Tenant, se
 async def trigger_change_bot_token(call: CallbackQuery, state: FSMContext):
     await call.answer()
     await state.set_state(TenantSettingsFSM.wait_bot_token)
-    text = "✏️ 请前往 @BotFather 获取新的 <code>HTTP API Token</code> 并发送给我：\n⚠️ <i>更换 Token 后系统会自动重启子机器人，请确保输入无误。</i>\n<i>发送 /cancel 取消操作</i>"
+    text = "✏️ 请前往 @BotFather 获取新的 <code>HTTP API Token</code> 并发送给我：\n⚠️ <i>更换 Token 后系统会先校验可用性再无缝热切换，不会导致原机器人意外断服。</i>\n<i>发送 /cancel 取消操作</i>"
     try:
         await call.message.edit_text(text, parse_mode="HTML")
     except TelegramBadRequest:
         pass
 
+
 @tenant_router.message(TenantSettingsFSM.wait_bot_token)
 async def process_change_bot_token(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
-    if message.text == "/cancel":
+    """零断服热换绑 Bot Token：先格式与在线 get_me() 校验，再落库热切，失败自动回滚 (修复 F-18、F-22)"""
+    from config import MASTER_BOT_TOKEN
+    from models import AsyncSessionLocal
+
+    if not message.text:
+        return await message.answer("❌ 请发送纯文本格式的 BotFather Token，或发送 /cancel 取消。")
+    if message.text.strip().lower() == "/cancel":
         await state.clear()
         return await message.answer("✅ 操作已取消。")
-        
-    new_token = message.text.strip()
-    if ":" not in new_token:
-        return await message.answer("❌ Token 格式不正确，请重新发送：")
-        
-    # 检查Token是否被其他租户占用
+
+    ok_fmt, err_fmt, new_token = validate_bot_token(message.text, master_bot_token=MASTER_BOT_TOKEN)
+    if not ok_fmt or not new_token:
+        return await message.answer(err_fmt, parse_mode="HTML")
+
     existing = await session.scalar(select(Tenant).where(Tenant.bot_token == new_token, Tenant.id != current_tenant.id))
     if existing:
         return await message.answer("❌ 该 Token 已被其他机器人使用，请重新获取全新的 Token！")
 
+    old_token = current_tenant.bot_token
+    tenant_id = current_tenant.id
+
+    # 先释放数据库连接再执行外部 Telegram get_me 校验，避免慢 I/O 占用连接池 (F-18)
     try:
-        # 1. 更新数据库
-        await session.execute(update(Tenant).where(Tenant.id == current_tenant.id).values(bot_token=new_token))
-        await session.commit()
-        
-        # 2. 动态卸载并重新挂载机器人 (无缝热更)
-        await message.answer("⏳ 正在验证并重新挂载新机器人，请稍候...")
-        await bot_manager.unmount_bot(current_tenant.id)
-        is_success = await bot_manager.mount_bot(current_tenant.id, new_token)
-        
-        if is_success:
-            await state.clear()
-            await message.answer("🎉 <b>Token 更换成功！</b>您的新机器人现已全面上线接客！", parse_mode="HTML")
-        else:
-            await state.clear()
-            await message.answer("⚠️ <b>Token 已更新入库，但验证失败未能启动！</b>\n请检查该 Token 是否正确或是否被其他程序占用，随时可重新修改。", parse_mode="HTML")
-            
+        await session.close()
+    except Exception:
+        pass
+
+    wait_msg = await message.answer("⏳ 正在在线校验新 Token 可用性，请稍候（原机器人保持运行）...")
+    ok_online, username, err_online = await bot_manager.validate_bot_token_online(new_token)
+    if not ok_online:
+        try:
+            await wait_msg.edit_text(err_online)
+        except Exception:
+            await message.answer(err_online)
+        return
+
+    try:
+        async with AsyncSessionLocal() as write_session:
+            dup = await write_session.scalar(select(Tenant).where(Tenant.bot_token == new_token, Tenant.id != tenant_id))
+            if dup:
+                await wait_msg.edit_text("❌ 该 Token 刚刚已被其他账号绑定，请重新获取新 Token。")
+                return
+            await write_session.execute(
+                update(Tenant).where(Tenant.id == tenant_id).values(bot_token=new_token)
+            )
+            await write_session.commit()
     except Exception as e:
-        await session.rollback()
-        await message.answer(f"❌ 发生异常，更换失败：{str(e)}")
+        logging.error("❌ [Tenant] 换绑 Token 落库异常 (tenant #%s): %s", tenant_id, e, exc_info=True)
+        await wait_msg.edit_text("❌ 更换失败，数据库写入异常，原机器人未受影响。")
+        return
+
+    await bot_manager.unmount_bot(tenant_id)
+    is_success = await bot_manager.mount_bot(tenant_id, new_token)
+
+    if is_success:
+        current_tenant.bot_token = new_token
+        await state.clear()
+        bot_label = f"@{username}" if username else "新机器人"
+        await wait_msg.edit_text(
+            f"🎉 <b>Token 更换成功！</b>您的 {bot_label} 现已无缝上线接客！",
+            parse_mode="HTML",
+        )
+    else:
+        # 挂载意外失败时自动回退旧 Token 并尝试恢复原机器人，最大限度避免断服
+        try:
+            async with AsyncSessionLocal() as rollback_session:
+                await rollback_session.execute(
+                    update(Tenant).where(Tenant.id == tenant_id).values(bot_token=old_token)
+                )
+                await rollback_session.commit()
+            if old_token:
+                await bot_manager.mount_bot(tenant_id, old_token)
+        except Exception as rb_err:
+            logging.error("🚨 [Tenant] 换绑失败后回滚旧 Token 异常 (tenant #%s): %s", tenant_id, rb_err)
+        await state.clear()
+        await wait_msg.edit_text(
+            "⚠️ <b>新 Token 挂载失败，系统已自动尝试回滚至原机器人配置。</b>\n请核实新 Token 状态后重试。",
+            parse_mode="HTML",
+        )
 
 
 @tenant_router.message(StateFilter('*'), F.text == "💰 加价设置")
@@ -555,18 +612,20 @@ async def trigger_markup_65k(call: CallbackQuery, state: FSMContext):
 
 @tenant_router.message(TenantSettingsFSM.wait_markup_65k)
 async def process_markup_65k(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
-    if message.text == "/cancel":
+    if not message.text:
+        return await message.answer("❌ 请输入有效的纯数字金额，或发送 /cancel 取消。")
+    if message.text.strip().lower() == "/cancel":
         await state.clear()
         return await message.answer("✅ 操作已取消。")
-        
+
     try:
-        new_markup = Decimal(message.text.strip())
-        if new_markup < 0: raise ValueError
-    except Exception:
-        return await message.answer("❌ 格式错误，请输入大于或等于 0 的有效数字：")
-        
+        new_markup = parse_money(message.text, allow_zero=True, max_decimals=6, max_value=Decimal("10000"))
+    except ValueError:
+        return await message.answer("❌ 格式错误，请输入大于等于 0 且最多 6 位小数的有效数字：")
+
     await session.execute(update(Tenant).where(Tenant.id == current_tenant.id).values(markup_65k=new_markup))
     await session.commit()
+    current_tenant.markup_65k = new_markup
     await state.clear()
     await message.answer(f"✅ <b>65K 加价修改成功！</b>\n当前 65K 纯利润设定为: <b>{format_amount(new_markup)} TRX</b>", parse_mode="HTML")
 
@@ -582,18 +641,20 @@ async def trigger_markup_131k(call: CallbackQuery, state: FSMContext):
 
 @tenant_router.message(TenantSettingsFSM.wait_markup_131k)
 async def process_markup_131k(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
-    if message.text == "/cancel":
+    if not message.text:
+        return await message.answer("❌ 请输入有效的纯数字金额，或发送 /cancel 取消。")
+    if message.text.strip().lower() == "/cancel":
         await state.clear()
         return await message.answer("✅ 操作已取消。")
-        
+
     try:
-        new_markup = Decimal(message.text.strip())
-        if new_markup < 0: raise ValueError
-    except Exception:
-        return await message.answer("❌ 格式错误，请输入大于或等于 0 的有效数字：")
-        
+        new_markup = parse_money(message.text, allow_zero=True, max_decimals=6, max_value=Decimal("10000"))
+    except ValueError:
+        return await message.answer("❌ 格式错误，请输入大于等于 0 且最多 6 位小数的有效数字：")
+
     await session.execute(update(Tenant).where(Tenant.id == current_tenant.id).values(markup_131k=new_markup))
     await session.commit()
+    current_tenant.markup_131k = new_markup
     await state.clear()
     await message.answer(f"✅ <b>131K 加价修改成功！</b>\n当前 131K 纯利润设定为: <b>{format_amount(new_markup)} TRX</b>", parse_mode="HTML")
 
@@ -615,41 +676,45 @@ async def start_activation(message: Message, state: FSMContext):
 
 @tenant_activation_router.message(TenantActivationStates.wait_code)
 async def process_activation_code(message: Message, state: FSMContext, session: AsyncSession):
+    if not message.text:
+        return await message.answer("❌ 请输入有效的纯文本激活码，或发送 /cancel 取消。")
     code_input = message.text.strip()
-    
+    if code_input.lower() == "/cancel":
+        await state.clear()
+        return await message.answer("✅ 已取消激活操作。")
+
     stmt = select(ActivationCode).where(ActivationCode.code == code_input, ActivationCode.is_used == False)
     db_code = await session.scalar(stmt)
-    
+
     if not db_code:
         return await message.answer("❌ 无效的激活码，或该激活码已被使用！请重新输入，或发 /cancel 取消。")
-    
+
     await state.update_data(valid_code=code_input)
     await state.set_state(TenantActivationStates.wait_token)
-    
+
     await message.answer(
         "✅ <b>激活码校验成功！</b>\n\n"
         "🤖 下一步：请前往 @BotFather 创建一个新机器人，并将获取到的 <code>HTTP API Token</code> 发送给我：",
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 @tenant_activation_router.message(TenantActivationStates.wait_token)
 async def process_bot_token(message: Message, state: FSMContext, session: AsyncSession):
-    """处理用户提交的 Bot Token，原子核销激活码并精准下发时长与特价权限 (修复 F-09、NEW-06)"""
-    import re
+    """处理用户提交的 Bot Token：先释放 DB 连接并在线校验 Token，再原子核销激活码并挂载 (修复 F-09、F-18、F-22、NEW-06)"""
     from sqlalchemy.exc import IntegrityError
     from config import MASTER_BOT_TOKEN
+    from models import AsyncSessionLocal
     from services.order_allocator import redeem_activation_code_atomic
 
     if not message.text:
         return await message.answer("❌ 请发送纯文本格式的 Bot Token，或发送 /cancel 取消。")
-    token = message.text.strip()
-    if token.lower() == "/cancel":
+    if message.text.strip().lower() == "/cancel":
         await state.clear()
         return await message.answer("✅ 已取消激活操作。")
-    if not re.match(r"^\d+:[A-Za-z0-9_-]+$", token):
-        return await message.answer("❌ Token 格式不正确，请重新发送！")
-    if token == MASTER_BOT_TOKEN:
-        return await message.answer("❌ 禁止使用母平台主机器人 Token！")
+
+    ok_fmt, err_fmt, token = validate_bot_token(message.text, master_bot_token=MASTER_BOT_TOKEN)
+    if not ok_fmt or not token:
+        return await message.answer(err_fmt, parse_mode="HTML")
 
     data = await state.get_data()
     valid_code = data.get("valid_code")
@@ -659,21 +724,32 @@ async def process_bot_token(message: Message, state: FSMContext, session: AsyncS
 
     user_id = message.from_user.id
 
+    # 先释放数据库连接再进行在线 get_me() 校验，避免慢 I/O 占用连接池且避免坏 Token 消耗卡密
     try:
-        res = await redeem_activation_code_atomic(
-            session,
-            code_str=valid_code,
-            tg_user_id=user_id,
-            bot_token=token,
-        )
-        if not res.get("ok"):
-            await session.rollback()
-            await state.clear()
-            if res.get("reason") == "already_tenant":
-                return await message.answer(res["error"], reply_markup=build_tenant_keyboard(True))
-            return await message.answer(res.get("error", "❌ 激活失败，请联系管理员。"))
+        await session.close()
+    except Exception:
+        pass
 
-        await session.commit()
+    ok_online, _username, err_online = await bot_manager.validate_bot_token_online(token)
+    if not ok_online:
+        return await message.answer(err_online)
+
+    try:
+        async with AsyncSessionLocal() as write_session:
+            res = await redeem_activation_code_atomic(
+                write_session,
+                code_str=valid_code,
+                tg_user_id=user_id,
+                bot_token=token,
+            )
+            if not res.get("ok"):
+                await write_session.rollback()
+                await state.clear()
+                if res.get("reason") == "already_tenant":
+                    return await message.answer(res["error"], reply_markup=build_tenant_keyboard(True))
+                return await message.answer(res.get("error", "❌ 激活失败，请联系管理员。"))
+
+            await write_session.commit()
         await state.clear()
 
         tenant_id = res["tenant_id"]
@@ -691,12 +767,11 @@ async def process_bot_token(message: Message, state: FSMContext, session: AsyncS
                 parse_mode="HTML",
             )
         else:
-            await message.answer("⚠️ 账号已激活，但您的 Bot Token 验证失败，机器人未能启动。\n请确认 Token 是否正确，稍后在后台【机器设置】中修改。")
+            await message.answer("⚠️ 账号已激活，但机器人启动失败。请稍后在后台【机器设置】中重试更换 Token。")
     except IntegrityError:
-        await session.rollback()
         await message.answer("❌ 该 Bot Token 已被其他账号绑定或您已是代理，请核实后重试。")
-    except Exception:
-        await session.rollback()
+    except Exception as e:
+        logging.error("❌ [Tenant] 激活码绑定异常 (user %s): %s", user_id, e, exc_info=True)
         await message.answer("❌ 激活失败，系统发生错误，请稍后重试。")
 
 # =====================================================================
@@ -1220,22 +1295,21 @@ async def process_set_special_65k(message: Message, current_tenant: Tenant, sess
         return await message.answer("✅ 操作已取消。")
 
     try:
-        new_price = Decimal(message.text.strip())
-        if not new_price.is_finite() or new_price < 0:
-            raise ValueError
-    except Exception:
-        return await message.answer("❌ 格式错误，请输入大于或等于 0 的有效数字：")
+        new_price = parse_money(message.text, allow_zero=True, max_decimals=6, max_value=Decimal("10000"))
+    except ValueError:
+        return await message.answer("❌ 格式错误，请输入大于等于 0 且最多 6 位小数的有效数字：")
 
     try:
         await session.execute(update(Tenant).where(Tenant.id == current_tenant.id).values(special_price_65k=new_price))
         await session.commit()
         current_tenant.special_price_65k = new_price
         await state.clear()
-        status_text = f"<b>{float(new_price):.2f} TRX</b>" if new_price > 0 else "<b>已关闭</b>"
+        status_text = f"<b>{format_amount(new_price)} TRX</b>" if new_price > 0 else "<b>已关闭</b>"
         await message.answer(f"✅ <b>65K 档位设置成功！</b>\n当前 65K 零售一口价设定为: {status_text}", parse_mode="HTML")
         await tenant_special_settings_handler(message, current_tenant, state, session)
-    except Exception:
+    except Exception as e:
         await session.rollback()
+        logging.error("❌ [Tenant] 设置 65K 特价失败 (tenant #%s): %s", current_tenant.id, e, exc_info=True)
         await message.answer("❌ 设置失败，发生系统异常，请稍后重试。")
         await state.clear()
 
@@ -1268,21 +1342,20 @@ async def process_set_special_131k(message: Message, current_tenant: Tenant, ses
         return await message.answer("✅ 操作已取消。")
 
     try:
-        new_price = Decimal(message.text.strip())
-        if not new_price.is_finite() or new_price < 0:
-            raise ValueError
-    except Exception:
-        return await message.answer("❌ 格式错误，请输入大于或等于 0 的有效数字：")
+        new_price = parse_money(message.text, allow_zero=True, max_decimals=6, max_value=Decimal("10000"))
+    except ValueError:
+        return await message.answer("❌ 格式错误，请输入大于等于 0 且最多 6 位小数的有效数字：")
 
     try:
         await session.execute(update(Tenant).where(Tenant.id == current_tenant.id).values(special_price_131k=new_price))
         await session.commit()
         current_tenant.special_price_131k = new_price
         await state.clear()
-        status_text = f"<b>{float(new_price):.2f} TRX</b>" if new_price > 0 else "<b>已关闭</b>"
+        status_text = f"<b>{format_amount(new_price)} TRX</b>" if new_price > 0 else "<b>已关闭</b>"
         await message.answer(f"✅ <b>131K 档位设置成功！</b>\n当前 131K 零售一口价设定为: {status_text}", parse_mode="HTML")
         await tenant_special_settings_handler(message, current_tenant, state, session)
-    except Exception:
+    except Exception as e:
         await session.rollback()
+        logging.error("❌ [Tenant] 设置 131K 特价失败 (tenant #%s): %s", current_tenant.id, e, exc_info=True)
         await message.answer("❌ 设置失败，发生系统异常，请稍后重试。")
         await state.clear()

@@ -146,21 +146,25 @@ async def main():
         # 0. 数据库配置自检与底层初始化 (必须第一步执行)
         await init_system_config()
 
-        # 1. 启动生命周期管理
+        # 1. 初始化共享 Redis 连接（母机器人与所有子机器人复用同一连接池）
+        from bot_manager import register_global_error_handler
+
+        redis_client = Redis.from_url(REDIS_URL, decode_responses=True)
+        bot_manager.bind_shared_redis(redis_client)
+
+        # 2. 启动生命周期管理与存活子机器人
         start_scheduler()
         await startup_all_active_bots()
         price_task = asyncio.create_task(auto_update_netts_price(AsyncSessionLocal))
         background_tasks.append(price_task)
 
-        # 2. 初始化母平台机器人
+        # 3. 初始化母平台机器人
         master_bot = Bot(token=MASTER_BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
-
-        # 挂载 RedisStorage
-        redis_client = Redis.from_url(REDIS_URL, decode_responses=True)
         master_storage = RedisStorage(redis_client, key_builder=DefaultKeyBuilder(with_bot_id=True))
         master_dp = Dispatcher(storage=master_storage)
+        register_global_error_handler(master_dp)
 
-        # 挂载第一道防线：Redis 漏斗防刷 (母平台也防 DDOS)
+        # 挂载第一道防线：Redis 漏斗防刷 (母平台也防 DDOS，Redis 故障自动降级为有界本地内存)
         throttle_mw = ThrottlingMiddleware(redis_client, rate_limit=1)
         master_dp.message.outer_middleware(throttle_mw)
         master_dp.callback_query.outer_middleware(throttle_mw)

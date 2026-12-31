@@ -67,6 +67,7 @@ class TronApiNode(Base):
     is_active = Column(Boolean, default=True)
     fail_count = Column(Integer, default=0)
     last_used_at = Column(DateTime)
+    cooldown_until = Column(DateTime, nullable=True)
 
 # ==================== 3. 链上扫块指针表 ====================
 class BlockScanPointer(Base):

@@ -225,6 +225,7 @@ CREATE TABLE `tron_api_nodes` (
   `is_active` tinyint(1) DEFAULT 1,
   `fail_count` int(11) DEFAULT 0,
   `last_used_at` datetime DEFAULT NULL,
+  `cooldown_until` datetime DEFAULT NULL,
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 

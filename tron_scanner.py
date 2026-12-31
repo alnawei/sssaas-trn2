@@ -650,9 +650,16 @@ async def fetch_tron_paginated(
     active_client = client if client is not None else await _get_scanner_http_session()
     last_error = "all_nodes_failed"
 
+    from utils.validators import validate_rpc_url
+
     for node in nodes:
         current_key = node.api_key
-        base_url = node.rpc_url.rstrip("/") if node.rpc_url else "https://api.trongrid.io"
+        raw_rpc_url = node.rpc_url.rstrip("/") if node.rpc_url else "https://api.trongrid.io"
+        ok_rpc, rpc_err, base_url = validate_rpc_url(raw_rpc_url)
+        if not ok_rpc or not base_url:
+            logging.error("🚫 [TronScanner] 跳过非法/存在 SSRF 风险的节点 #%s (%s): %s", node.id, raw_rpc_url, rpc_err)
+            last_error = f"unsafe_rpc_url_node_{node.id}"
+            continue
         url = f"{base_url}/v1/accounts/{address}/{endpoint}"
 
         headers = {"Accept": "application/json"}

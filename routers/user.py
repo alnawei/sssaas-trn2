@@ -20,12 +20,11 @@ from models import SystemConfig, Tenant, User, UserReceiveAddress, MicroDepositO
 # 导入您项目对应的模型与统一的主回复键盘构建器
 from config import SAAS_BOT_URL
 from keyboards.reply import build_user_main_keyboard
-from sqlalchemy import select, desc, text
+from sqlalchemy import select, desc
 from tron_scanner import handle_balance_purchase
 from tron_utils import is_valid_tron_address
 import logging
 import re
-from sqlalchemy import text
 
 
 
@@ -265,10 +264,13 @@ def get_user_router() -> Router:
                 special_price_text = f"\n├ 2️⃣ <b>免费转 2 笔 U (131K)</b>：{spec_131k:g} TRX"
 
         # 2. 拼接 /start 完整欢迎语上半部分
+        from utils.validators import escape_html
+
+        safe_first_name = escape_html(tg_user.first_name or "用户")
         welcome_text = (
             "⚡️ <b>波场全自动能量分销系统</b>\n\n"
             "<b>👤 我的账户</b>\n"
-            f"├ 昵称：{tg_user.first_name}\n"
+            f"├ 昵称：{safe_first_name}\n"
             f"├ 编号：<code>{tg_user.id}</code>\n"
             f"├ 余额：{user_balance} TRX\n"
             f"└ 数据：{total_orders} 笔 | 共消费 {total_spent} TRX\n\n"
@@ -609,31 +611,43 @@ def get_user_router() -> Router:
         )
         await message.answer(intro_text, parse_mode="HTML")
 
-    # 5. 底部键盘：联系官方客服
+    # 5. 底部键盘：联系官方客服 (修复 NEW-08 链接格式拼接崩溃)
     @router.message(StateFilter('*'), F.text == "💁 联系官方客服")
     async def saas_contact_cs_handler(message: Message, current_tenant, session: AsyncSession):
-        if current_tenant: return 
-        
+        if current_tenant:
+            return
+        from utils.validators import escape_html, to_telegram_button_url
+
         sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
-        raw_link = sys_config.customer_service_link.split(',')[0].strip() if sys_config.customer_service_link else ""
-        
-        if raw_link.startswith("@"):
-            cs_link = f"https://t.me/{raw_link[1:]}"
-        elif raw_link and not raw_link.startswith("http"):
-            cs_link = f"https://{raw_link}"
+        raw_entries = [
+            item.strip()
+            for item in (getattr(sys_config, "customer_service_link", "") or "").split(",")
+            if item.strip()
+        ]
+        cs_url = None
+        for entry in raw_entries:
+            cs_url = to_telegram_button_url(entry)
+            if cs_url:
+                break
+
+        if cs_url:
+            cs_kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="💬 点击联系客服", url=cs_url)]]
+            )
+            await message.answer(
+                "👨‍💻 <b>官方客服中心</b>\n\n"
+                "点击下方按钮与我们的客服人员取得联系：",
+                reply_markup=cs_kb,
+                parse_mode="HTML",
+            )
+        elif raw_entries:
+            await message.answer(
+                "👨‍💻 <b>官方客服中心</b>\n\n"
+                f"当前客服联系方式：<code>{escape_html(raw_entries[0])}</code>",
+                parse_mode="HTML",
+            )
         else:
-            cs_link = raw_link or "https://t.me/"
-            
-        cs_kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💬 点击联系客服", url=cs_link)]
-        ])
-        
-        await message.answer(
-            "👨‍💻 <b>官方客服中心</b>\n\n"
-            "点击下方按钮与我们的客服人员取得联系：",
-            reply_markup=cs_kb,
-            parse_mode="HTML"
-        )
+            await message.answer("👨‍💻 当前暂未配置官方客服联系方式，请稍后再试。")
     # =========================================================
     # 模块 C：子机器人 - “👤 个人中心”与充值账户回流
     # =========================================================
@@ -1157,106 +1171,127 @@ def get_user_router() -> Router:
         )
         await call.answer()
 
-    # 2. Token 接收、排重、核销与动态点火
+    # 2. Token 接收、排重、在线校验、核销与动态点火 (修复 F-18、F-22、NEW-04)
     @router.message(CloneBotFSM.waiting_for_token)
     async def process_clone_token(message: Message, state: FSMContext, session: AsyncSession):
-        """处理 Token、核销订单并创建/更新租户，最后拉起子机器人"""
+        """处理 Token、在线校验、原子核销订单并创建/更新租户，最后拉起子机器人"""
+        from bot_manager import bot_manager
+        from config import MASTER_BOT_TOKEN
+        from models import AsyncSessionLocal
+        from utils.time_utils import utc_now
+        from utils.validators import validate_bot_token
+
         if not message.text:
             return await message.answer("❌ 请发送纯文本格式的 BotFather Token，或发送 /cancel 取消。")
-        if message.text.strip().lower() == '/cancel':
+        if message.text.strip().lower() == "/cancel":
             await state.clear()
             await message.answer("✅ 已退出绑定操作。")
             return
 
-        token = message.text.strip()
-        if not re.match(r'^\d+:[A-Za-z0-9_-]+$', token):
-            await message.answer("❌ <b>Token 格式错误！</b>\n请确保是从 @BotFather 复制的完整 API Token，请重新发送：\n(如 123456:ABC-DEF1234ghIkl-zyx57W2v...)", parse_mode="HTML")
+        ok_fmt, err_fmt, token = validate_bot_token(message.text, master_bot_token=MASTER_BOT_TOKEN)
+        if not ok_fmt or not token:
+            await message.answer(err_fmt, parse_mode="HTML")
             return
 
         exist_tenant = (await session.execute(select(Tenant).where(Tenant.bot_token == token))).scalars().first()
         if exist_tenant:
-            await message.answer("❌ <b>绑定失败！</b>\n该机器人 Token 已经被绑定过，请去 @BotFather 重新生成一个全新的机器人 Token。")
+            await message.answer("❌ <b>绑定失败！</b>\n该机器人 Token 已经被绑定过，请去 @BotFather 重新生成一个全新的机器人 Token。", parse_mode="HTML")
             return
 
         state_data = await state.get_data()
         order_id = state_data.get("order_id")
-        days = state_data.get("days", 30)
         if not order_id:
             await state.clear()
             return await message.answer("❌ 订单凭证已过期或关联丢失，请联系管理员核实。")
 
         tg_user = message.from_user
 
+        # 释放中间件数据库连接后再进行外部 Telegram get_me 校验，避免慢 I/O 占用连接池且防坏 Token 消耗订单
         try:
-            order_stmt = (
-                select(SaaSOrder)
-                .where(
-                    SaaSOrder.id == order_id,
-                    SaaSOrder.tg_user_id == tg_user.id,
-                    SaaSOrder.order_type == "clone",
-                    SaaSOrder.status == "PAID",
+            await session.close()
+        except Exception:
+            pass
+
+        ok_online, _username, err_online = await bot_manager.validate_bot_token_online(token)
+        if not ok_online:
+            return await message.answer(err_online)
+
+        try:
+            async with AsyncSessionLocal() as write_session:
+                dup_tenant = (await write_session.execute(select(Tenant).where(Tenant.bot_token == token))).scalars().first()
+                if dup_tenant:
+                    return await message.answer("❌ 该机器人 Token 刚刚已被绑定，请更换全新的 Token。")
+
+                order_stmt = (
+                    select(SaaSOrder)
+                    .where(
+                        SaaSOrder.id == order_id,
+                        SaaSOrder.tg_user_id == tg_user.id,
+                        SaaSOrder.order_type == "clone",
+                        SaaSOrder.status == "PAID",
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            order = (await session.execute(order_stmt)).scalar_one_or_none()
-            if not order:
-                await session.rollback()
-                await state.clear()
-                return await message.answer("❌ 该授权订单不存在、未完成支付或已被核销激活，无法重复绑定。")
+                order = (await write_session.execute(order_stmt)).scalar_one_or_none()
+                if not order:
+                    await write_session.rollback()
+                    await state.clear()
+                    return await message.answer("❌ 该授权订单不存在、未完成支付或已被核销激活，无法重复绑定。")
 
-            order.status = "ACTIVATED"
-            days = int(str(order.days))
+                order.status = "ACTIVATED"
+                days = int(str(order.days))
 
-            tenant_stmt = select(Tenant).where(Tenant.owner_tg_id == tg_user.id).with_for_update()
-            tenant = (await session.execute(tenant_stmt)).scalar_one_or_none()
+                tenant_stmt = select(Tenant).where(Tenant.owner_tg_id == tg_user.id).with_for_update()
+                tenant = (await write_session.execute(tenant_stmt)).scalar_one_or_none()
 
-            now = datetime.utcnow()
-            had_existing_tenant = tenant is not None
-            if tenant:
-                tenant.bot_token = token
-                tenant.is_active = True
-                if tenant.expire_time < now:
-                    tenant.expire_time = now + timedelta(days=days)
+                now = utc_now()
+                had_existing_tenant = tenant is not None
+                if tenant:
+                    tenant.bot_token = token
+                    tenant.is_active = True
+                    if tenant.expire_time < now:
+                        tenant.expire_time = now + timedelta(days=days)
+                    else:
+                        tenant.expire_time = tenant.expire_time + timedelta(days=days)
                 else:
-                    tenant.expire_time = tenant.expire_time + timedelta(days=days)
-            else:
-                expire_time = now + timedelta(days=days)
-                tenant = Tenant(
-                    owner_tg_id=tg_user.id,
-                    bot_token=token,
-                    expire_time=expire_time,
-                    deposit_balance=Decimal("0.00"),
-                    profit_balance=Decimal("0.00"),
-                    is_active=True
-                )
-                session.add(tenant)
+                    expire_time = now + timedelta(days=days)
+                    tenant = Tenant(
+                        owner_tg_id=tg_user.id,
+                        bot_token=token,
+                        expire_time=expire_time,
+                        deposit_balance=Decimal("0.00"),
+                        profit_balance=Decimal("0.00"),
+                        is_active=True,
+                    )
+                    write_session.add(tenant)
 
-            await session.commit()
-            await session.refresh(tenant)
+                await write_session.commit()
+                await write_session.refresh(tenant)
+                tenant_id = tenant.id
+                tenant_expire = tenant.expire_time
+
             await state.clear()
 
-            from bot_manager import bot_manager
             try:
                 if had_existing_tenant:
-                    await bot_manager.unmount_bot(tenant.id)
-                is_success = await bot_manager.mount_bot(tenant.id, token)
+                    await bot_manager.unmount_bot(tenant_id)
+                is_success = await bot_manager.mount_bot(tenant_id, token)
                 if is_success:
                     await message.answer(
                         f"🎉 <b>点火成功！您的专属机器人已上线！</b>\n\n"
-                        f"🆔 租户 ID：#{tenant.id}\n"
-                        f"⏳ 到期时间：<code>{tenant.expire_time.strftime('%Y-%m-%d %H:%M')}</code>\n\n"
+                        f"🆔 租户 ID：#{tenant_id}\n"
+                        f"⏳ 到期时间：<code>{tenant_expire.strftime('%Y-%m-%d %H:%M')}</code>\n\n"
                         f"🚀 请前往您的新机器人发送 /start，即可进入您的专属超管后台配置利润率与收款地址！",
-                        parse_mode="HTML"
+                        parse_mode="HTML",
                     )
                 else:
-                    await message.answer("⚠️ <b>数据库记录已生成，但机器人进程拉起失败！</b>\n您的 Token 可能已被其他系统占用或失效，请前往【⚙️ 机器设置】尝试更换。")
+                    await message.answer("⚠️ <b>数据库记录已生成，但机器人进程拉起失败！</b>\n您的 Token 可能已被其他系统占用或失效，请前往【⚙️ 机器设置】尝试更换。", parse_mode="HTML")
             except Exception as bot_err:
                 logging.error("⚠️ [User] 克隆机器人挂载异常: %s", bot_err, exc_info=True)
                 await message.answer("⚠️ 机器人拉起异常，请联系总管检查网络或前往【⚙️ 机器设置】重试。")
 
         except Exception as e:
-            await session.rollback()
             logging.error("❌ [User] 克隆订单核销失败: %s", e, exc_info=True)
             await message.answer("❌ 系统异常，核销失败，请稍后重试或联系客服。")
 
