@@ -27,8 +27,9 @@ from models import (
     User,
     engine as default_engine,
 )
-from netts_api import fire_netts_silent
+from netts_api import delegate_energy, fire_netts_silent
 from services.instance_lock import MySQLNamedLock, SCANNER_LEADER_LOCK
+from services.runtime_tasks import runtime_tasks
 from utils.time_utils import utc_now
 
 # 🛡️ 官方 USDT (TRC20) 智能合约地址，绝对防假币！
@@ -397,71 +398,176 @@ async def handle_balance_purchase(user_id: int, address: str, amount_type: str, 
             await send_tg_message(user_id, "❌ <b>能量派发失败</b>\n\n上游网络波动或库存不足，派发中断。<b>扣除的 TRX 已全额安全退回至您的账户</b>，请稍后重试！")
 
 
-async def dispatch_special_energy(target_address: str, amount: int, order_id: int, session_maker, duration: str = "1h"):
-    success = await fire_netts_silent(target_address, amount, duration)
+async def _notify_super_admin(bot, text: str) -> None:
+    if bot is None:
+        return
+    try:
+        from config import SUPER_ADMIN_ID
+        await bot.send_message(chat_id=SUPER_ADMIN_ID, text=text, parse_mode="HTML")
+    except Exception:
+        pass
 
+
+async def dispatch_special_energy(
+    target_address: str,
+    amount: int,
+    order_id: int,
+    session_maker,
+    duration: str = "1h",
+    bot=None,
+):
+    result = await delegate_energy(target_address, amount, duration, order_id=order_id)
+
+    if result.get("success"):
+        for attempt in range(1, 4):
+            async with session_maker() as session:
+                try:
+                    order = await session.scalar(
+                        select(EnergyOrder)
+                        .where(EnergyOrder.id == order_id)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                    if not order:
+                        logging.error(f"❌ [发货回执] 致命异常：找不到订单 #{order_id}，无法更新状态！")
+                        return
+                    if order.status != "PROCESSING":
+                        logging.info(f"ℹ️ [发货回执] 订单 #{order_id} 当前状态为 {order.status}，跳过迟到回执。")
+                        return
+                    order.status = "SUCCESS"
+                    await session.commit()
+                    logging.info(f"🎉 [发货回执] 订单 #{order_id} 能量下发成功({duration})，资金流转闭环完成！")
+                    return
+                except Exception as e:
+                    await session.rollback()
+                    logging.error(
+                        f"🚨 [发货回执] 订单 #{order_id} 上游已发货但落盘失败 (第 {attempt}/3 次): {e}",
+                        exc_info=True,
+                    )
+                    if attempt < 3:
+                        await asyncio.sleep(0.3 * attempt)
+        # 落盘重试失败绝不自动退款，留待人工核对
+        try:
+            async with session_maker() as fallback_session:
+                await fallback_session.execute(
+                    update(EnergyOrder)
+                    .where(EnergyOrder.id == order_id, EnergyOrder.status == "PROCESSING")
+                    .values(status="MANUAL_REVIEW")
+                )
+                await fallback_session.commit()
+        except Exception:
+            pass
+        await _notify_super_admin(
+            bot,
+            f"🚨 <b>【特价订单落盘异常】</b>\n订单 #{order_id} 上游 Netts 已返回成功，但数据库落盘失败，已转入 <code>MANUAL_REVIEW</code>，请核对后点击确认成功（切勿退款）。",
+        )
+        return
+
+    if result.get("uncertain"):
+        async with session_maker() as session:
+            try:
+                order = await session.scalar(
+                    select(EnergyOrder)
+                    .where(EnergyOrder.id == order_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if not order or order.status != "PROCESSING":
+                    return
+                order.status = "MANUAL_REVIEW"
+                await session.commit()
+                logging.warning(
+                    f"⚠️ [发货回执] 订单 #{order_id} Netts 结果未知 ({result.get('msg')})，已转 MANUAL_REVIEW（未自动退款）。"
+                )
+            except Exception as e:
+                await session.rollback()
+                logging.error(f"❌ [发货回执] 订单 #{order_id} 标记 MANUAL_REVIEW 失败: {e}", exc_info=True)
+        await _notify_super_admin(
+            bot,
+            f"⚠️ <b>【特价订单待人工核对】</b>\n订单 #{order_id} 上游发货结果不确定：{result.get('msg', '未知原因')}\n"
+            f"已冻结本金并转入 <code>MANUAL_REVIEW</code>，请在 Netts 后台核实后再裁决。",
+        )
+        return
+
+    # 明确失败 (uncertain=False)：安全退回代理本金
     async with session_maker() as session:
         try:
-            order = (await session.execute(
-                select(EnergyOrder).where(EnergyOrder.id == order_id).with_for_update()
-            )).scalar_one_or_none()
-
+            order = await session.scalar(
+                select(EnergyOrder)
+                .where(EnergyOrder.id == order_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
             if not order:
-                logging.error(f"❌ [发货回执] 致命异常：找不到订单 #{order_id}，无法更新状态或退款！")
+                logging.error(f"❌ [发货回执] 致命异常：找不到订单 #{order_id}，无法退款！")
+                return
+            if order.status != "PROCESSING":
+                logging.info(f"ℹ️ [发货回执] 订单 #{order_id} 当前状态为 {order.status}，跳过迟到回执。")
                 return
 
-            if order.status != 'PROCESSING':
-                logging.info(f"ℹ️ [发货回执] 订单 #{order_id} 当前状态为 {order.status}，跳过迟到回执，避免重复记账。")
-                return
-
-            if success:
-                order.status = 'SUCCESS'
-                await session.commit()
-                logging.info(f"🎉 [发货回执] 订单 #{order_id} 能量下发成功({duration})，资金流转闭环完成！")
-            else:
-                logging.warning(f"⚠️ [发货回执] 订单 #{order_id} 发货失败，立即启动代理商本金退款程序...")
-                order.status = 'FAILED_REFUNDED'
-
-                tenant = (await session.execute(
-                    select(Tenant).where(Tenant.id == order.tenant_id).with_for_update()
-                )).scalar_one_or_none()
-
-                if tenant:
-                    refund_amount = order.admin_base_cost
-                    tenant.deposit_balance = tenant.deposit_balance + refund_amount
-                    logging.info(f"✅ [发货回执] 退款成功！已向租户 #{tenant.id} 的进货本金池退回 {refund_amount} TRX。")
-                else:
-                    logging.error(f"❌ [发货回执] 找不到租户 #{order.tenant_id}，退款失败，发生死账！")
-
-                await session.commit()
-
+            logging.warning(f"⚠️ [发货回执] 订单 #{order_id} 上游明确拒绝 ({result.get('msg')})，退还代理本金...")
+            order.status = "FAILED_REFUNDED"
+            refund_amount = Decimal(str(order.admin_base_cost or 0))
+            if refund_amount > 0 and order.tenant_id and order.tenant_id > 0:
+                res = await session.execute(
+                    update(Tenant)
+                    .where(Tenant.id == order.tenant_id)
+                    .values(deposit_balance=Tenant.deposit_balance + refund_amount)
+                )
+                if res.rowcount != 1:
+                    logging.error(f"❌ [发货回执] 找不到租户 #{order.tenant_id}，本金退还失败！")
+            await session.commit()
+            logging.info(f"✅ [发货回执] 订单 #{order_id} 明确失败退款完成：已向租户 #{order.tenant_id} 退回 {refund_amount} TRX。")
         except Exception as e:
             await session.rollback()
             logging.error(f"❌ [发货回执] 状态流转或退款落盘发生严重异常: {e}", exc_info=True)
 
 
-async def dispatch_global_special_energy(target_address: str, amount: int, order_id: int, session_maker, duration: str = "5m"):
-    success = await fire_netts_silent(target_address, amount, duration)
+async def dispatch_global_special_energy(
+    target_address: str,
+    amount: int,
+    order_id: int,
+    session_maker,
+    duration: str = "5m",
+    bot=None,
+):
+    result = await delegate_energy(target_address, amount, duration, order_id=order_id)
 
     async with session_maker() as session:
         try:
             order = await session.scalar(
-                select(EnergyOrder).where(EnergyOrder.id == order_id).with_for_update()
+                select(EnergyOrder)
+                .where(EnergyOrder.id == order_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if not order:
                 logging.error(f"❌ [全局直营回执] 找不到订单 #{order_id}，无法更新状态。")
                 return
-
-            if order.status != 'PROCESSING':
+            if order.status != "PROCESSING":
                 logging.info(f"ℹ️ [全局直营回执] 订单 #{order_id} 当前状态为 {order.status}，跳过迟到回执。")
                 return
 
-            order.status = 'SUCCESS' if success else 'FAILED_SILENT'
+            if result.get("success"):
+                order.status = "SUCCESS"
+            elif result.get("uncertain"):
+                order.status = "MANUAL_REVIEW"
+            else:
+                order.status = "FAILED_SILENT"
             await session.commit()
-            logging.info(f"{'✅' if success else '❌'} [全局直营回执] 订单 #{order_id} 状态已更新为 {order.status}。")
+            logging.info(f"{'✅' if result.get('success') else '⚠️'} [全局直营回执] 订单 #{order_id} 状态已更新为 {order.status}。")
         except Exception as e:
             await session.rollback()
             logging.error(f"❌ [全局直营回执] 状态落盘失败: {e}", exc_info=True)
+            return
+
+    if not result.get("success"):
+        await _notify_super_admin(
+            bot,
+            f"⚠️ <b>【全局直营特价异常】</b>\n订单 #{order_id} | 目标：<code>{target_address}</code>\n"
+            f"状态：<code>{'MANUAL_REVIEW' if result.get('uncertain') else 'FAILED_SILENT'}</code>\n"
+            f"原因：{result.get('msg', '未知原因')}",
+        )
 
 
 # ==================== 3. 动态节点池与链上数据请求 ====================
@@ -907,8 +1013,36 @@ async def process_trx_transfer_atomic(
                         tenant_dur,
                     )
                 else:
-                    await tx_session.rollback()
-                    return {"status": "insufficient_deposit"}
+                    # NEW-03: 代理本金不足或成本异常时禁止静默回滚，明确记账 FAILED_INSUFFICIENT_DEPOSIT 并通知租户与超管
+                    fail_order = EnergyOrder(
+                        tenant_id=tenant.id,
+                        order_type=order_type,
+                        target_address=from_address,
+                        admin_base_cost=deduction_cost,
+                        tenant_markup=Decimal("0"),
+                        total_user_deducted=actual_trx_amount,
+                        status="FAILED_INSUFFICIENT_DEPOSIT",
+                        tx_hash=tx_hash,
+                    )
+                    tx_session.add(fail_order)
+                    tx_session.add(ProcessedTx(tx_hash=tx_hash))
+                    await tx_session.flush()
+                    fail_order_id = fail_order.id
+                    current_dep = Decimal(str(tenant.deposit_balance or 0))
+                    owner_tg_id = int(tenant.owner_tg_id)
+                    tid = tenant.id
+                    await tx_session.commit()
+                    post_commit_action = (
+                        "insufficient_deposit",
+                        tid,
+                        owner_tg_id,
+                        fail_order_id,
+                        from_address,
+                        actual_trx_amount,
+                        deduction_cost,
+                        current_dep,
+                        tx_hash,
+                    )
 
             # 🔀 分流 3：全局超管兜底特价直转
             elif global_special_addr and current_addr == global_special_addr:
@@ -935,12 +1069,17 @@ async def process_trx_transfer_atomic(
                     energy_amount = 131000
 
                 if energy_amount > 0:
+                    real_netts_cost = (
+                        Decimal(str(sys_config.netts_cost_65k or 0))
+                        if "65K" in order_type
+                        else Decimal(str(sys_config.netts_cost_131k or 0))
+                    )
                     new_order = EnergyOrder(
                         tenant_id=0,
                         order_type=order_type,
                         target_address=from_address,
-                        admin_base_cost=Decimal("0"),
-                        tenant_markup=actual_trx_amount,
+                        admin_base_cost=real_netts_cost,
+                        tenant_markup=actual_trx_amount - real_netts_cost,
                         total_user_deducted=actual_trx_amount,
                         status="PROCESSING",
                         tx_hash=tx_hash,
@@ -1012,11 +1151,41 @@ async def process_trx_transfer_atomic(
         elif kind == "dispatch_special":
             _, to_addr, energy_amount, order_id, tenant_dur = post_commit_action
             logging.info(f"🎉 [特价派发] 代理本金暗扣成功！已拉起 Netts 发货任务 (订单 #{order_id}, 时效: {tenant_dur})。")
-            asyncio.create_task(dispatch_special_energy(to_addr, energy_amount, order_id, session_maker, duration=tenant_dur))
+            runtime_tasks.create_task(
+                dispatch_special_energy(to_addr, energy_amount, order_id, session_maker, duration=tenant_dur, bot=bot),
+                name=f"dispatch-special-{order_id}",
+            )
+        elif kind == "insufficient_deposit":
+            _, tid, owner_tg_id, fail_oid, buyer_addr, paid_amt, need_cost, cur_dep, txid = post_commit_action
+            logging.warning(
+                f"🚨 [特价拦截] 租户 #{tid} 本金不足 (需 {need_cost}, 现 {cur_dep})，订单 #{fail_oid} 已记账 FAILED_INSUFFICIENT_DEPOSIT。"
+            )
+            tenant_alert = (
+                f"🚨 <b>【特价订单派发失败：进货本金不足】</b>\n\n"
+                f"🔖 订单号：<code>#{fail_oid}</code>\n"
+                f"👤 客户付款地址：<code>{buyer_addr}</code>\n"
+                f"💰 客户已付金额：<code>{paid_amt:g}</code> TRX\n"
+                f"📉 所需本金：<code>{need_cost:g}</code> TRX | 当前本金：<code>{cur_dep:g}</code> TRX\n"
+                f"🔗 链上哈希：<code>{txid}</code>\n\n"
+                f"⚠️ <i>请立即充值本金并手工补发或联系客户退款！</i>"
+            )
+            if bot is not None:
+                try:
+                    await bot.send_message(chat_id=owner_tg_id, text=tenant_alert, parse_mode="HTML")
+                except Exception:
+                    pass
+                await _notify_super_admin(
+                    bot,
+                    f"⚠️ <b>【租户特价本金不足预警】</b>\n租户 #{tid} (TG: <code>{owner_tg_id}</code>) 订单 #{fail_oid} 未发货（需 {need_cost:g}, 余 {cur_dep:g} TRX）。",
+                )
+            return {"status": "insufficient_deposit"}
         elif kind == "dispatch_global_special":
             _, to_addr, energy_amount, order_id = post_commit_action
             logging.info(f"🎉 [特价派发] 💰 超管直营订单 #{order_id} 落盘！强制时效: 5m。")
-            asyncio.create_task(dispatch_global_special_energy(to_addr, energy_amount, order_id, session_maker, "5m"))
+            runtime_tasks.create_task(
+                dispatch_global_special_energy(to_addr, energy_amount, order_id, session_maker, "5m", bot=bot),
+                name=f"dispatch-global-special-{order_id}",
+            )
 
     return {"status": "processed"}
 

@@ -273,7 +273,8 @@ async def test_saas_payment_ignores_order_older_than_ten_minutes(db_session):
 
 
 @pytest.mark.asyncio
-async def test_special_processing_order_times_out_and_refunds_tenant(db_session):
+async def test_special_processing_order_times_out_and_moves_to_manual_review(db_session):
+    """Per frozen security rule F-05: stale PROCESSING orders move to MANUAL_REVIEW without blind refund."""
     tenant, _user = await create_tenant_user(db_session)
     tenant.deposit_balance = Decimal("5")
     stale_order = EnergyOrder(
@@ -288,12 +289,12 @@ async def test_special_processing_order_times_out_and_refunds_tenant(db_session)
     db_session.add(stale_order)
     await db_session.commit()
 
-    closed = await finalize_stale_special_orders(db_session, now=datetime.utcnow())
+    moved = await finalize_stale_special_orders(db_session, now=datetime.utcnow())
     await db_session.commit()
 
-    assert closed == 1
-    assert stale_order.status == "FAILED_REFUNDED"
-    assert tenant.deposit_balance == Decimal("7.500000")
+    assert moved == 1
+    assert stale_order.status == "MANUAL_REVIEW"
+    assert tenant.deposit_balance == Decimal("5.000000")
 
 
 @pytest.mark.asyncio

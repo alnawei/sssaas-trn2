@@ -314,12 +314,12 @@ def get_user_router() -> Router:
             welcome_text += (
                 "<b>💥 特价能量：</b>"
                 f"{special_price_text}\n"
-                "├ 📥 <b>使用教程</b>：转账对应数量的 TRX 到下面地址，3秒后再去转 U 不扣 TRX 手续费！\n"
+                "├ 📥 <b>使用教程</b>：转账对应数量的 TRX 到下面地址，链上确认后约 1 分钟自动派发能量，再转 U 不扣 TRX 手续费！\n"
                 f"├ ⏱ <b>时效说明</b>：能量 <b>{dur_cn}</b> 内有效，到期自动收回。\n"
                 "└ ✅ <b>能量租用地址 (点击自动复制)</b>：\n"
                 f"<code>{special_address}</code>\n"
-                "   <i>(付款后立即生效，秒到不提醒)</i>\n\n"
-                "👇 💡 强烈建议您将此地址<b>【点击复制】</b>并保存至您的收藏夹，随时转账，随时秒到！\n\n"
+                "   <i>(链上固化确认后自动生效，约 1 分钟到账，静默下发不另提醒)</i>\n\n"
+                "👇 💡 强烈建议您将此地址<b>【点击复制】</b>并保存至您的收藏夹，随时转账，确认后自动派发！\n\n"
             )
         # 获取用户默认绑定的接收地址 (对应 default_receive_address_id)
         default_address = None
@@ -388,12 +388,12 @@ def get_user_router() -> Router:
             "⚡️ <b>专属限时特价能量供应</b>\n\n"
             "<b>💥 特价能量：</b>"
             f"{special_price_text}\n"
-            "├ 📥 <b>使用教程</b>：转账对应数量的 TRX 到下面地址，3秒后再去转 U 不扣 TRX 手续费！\n"
+            "├ 📥 <b>使用教程</b>：转账对应数量的 TRX 到下面地址，链上确认后约 1 分钟自动派发能量，再转 U 不扣 TRX 手续费！\n"
             f"├ ⏱ <b>时效说明</b>：能量 <b>{dur_cn}</b> 内有效，到期自动收回。\n"
             "└ ✅ <b>能量租用地址 (点击自动复制)</b>：\n"
             f"<code>{special_address}</code>\n"
-            "   <i>(付款后立即生效，秒到不提醒)</i>\n\n"
-            "👇 💡 强烈建议您将此地址<b>【点击复制】</b>并保存至您的收藏夹，随时转账，随时秒到！"
+            "   <i>(链上固化确认后自动生效，约 1 分钟到账，静默下发不另提醒)</i>\n\n"
+            "👇 💡 强烈建议您将此地址<b>【点击复制】</b>并保存至您的收藏夹，随时转账，确认后自动派发！"
         )
 
         await message.answer(special_card_text, parse_mode="HTML")
@@ -876,220 +876,121 @@ def get_user_router() -> Router:
 
         await message.answer(rent_text, reply_markup=kb, parse_mode="HTML")
 
-    # 2. 核心业务逻辑：处理租用回调 (带原子锁的安全扣费与 Netts 发货预留)
+    # 2. 核心业务逻辑：处理租用回调 (两阶段短事务 + 隔离 UI 异常 + 原子分润与三态发货)
     @router.callback_query(F.data.in_(["rent_65k", "rent_131k"]))
     async def cb_process_rent_energy(call: CallbackQuery, current_tenant, session: AsyncSession):
+        from models import AsyncSessionLocal
+        from services.energy_service import create_balance_energy_order, settle_balance_energy_order
+
         if not current_tenant:
-            await call.answer("❌ 操作失败：仅能在子机器人中进行租用。")
+            await call.answer("❌ 操作失败：仅能在子机器人中进行租用。", show_alert=True)
             return
-            
+
         tg_user = call.from_user
-        
-        # 🛡️ UI 层并发锁：接管点击后，立刻销毁内联键盘，防止散客疯狂连点打满数据库连接池
+
+        # 🛡️ UI 层并发锁：接管点击后立刻销毁内联键盘，防止连点重复下单
         try:
             await call.message.edit_reply_markup(reply_markup=None)
             await call.message.edit_text("🔄 <b>正在锁定库存与校验安全环境，请稍候...</b>", parse_mode="HTML")
         except TelegramBadRequest:
-            # 已经被点过并销毁了，直接丢弃并发请求
             return
-        
-        # 1. 校验用户身份
-        user = await session.scalar(
-            select(User).where(User.tenant_id == current_tenant.id, User.tg_user_id == tg_user.id)
+
+        # 立即释放中间件可能持有的空闲数据库连接，避免外部 Netts HTTP 期间占用连接池 (F-18)
+        try:
+            await session.close()
+        except Exception:
+            pass
+
+        # Phase 1 短事务：校验定价 > 0、地址归属、原子扣款并落盘 PROCESSING 订单
+        phase1 = await create_balance_energy_order(
+            AsyncSessionLocal,
+            tenant_id=current_tenant.id,
+            tg_user_id=tg_user.id,
+            energy_kind=call.data,
         )
-        if not user:
-            await call.answer("❌ 校验失败：未找到您的账户记录！", show_alert=True)
-            return
-            
-        # 2. 校验默认地址
-        default_address = None
-        if user.default_receive_address_id:
-            from models import UserReceiveAddress
-            default_address = await session.scalar(
-                select(UserReceiveAddress).where(UserReceiveAddress.id == user.default_receive_address_id)
-            )
-            
-        if not default_address:
-            await call.answer("❌ 操作失败：您尚未绑定默认接收地址。\n\n请先点击菜单栏【📍 地址管理】进行添加！", show_alert=True)
+        if not phase1.get("ok"):
+            err_text = phase1.get("error", "❌ 下单失败，请稍后重试。")
+            try:
+                await call.message.edit_text(err_text, parse_mode="HTML")
+            except Exception:
+                pass
+            try:
+                await call.answer(err_text[:180], show_alert=True)
+            except Exception:
+                pass
             return
 
-        # 3. 动态核算当前最终售价
-        sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
-        
-        if call.data == "rent_65k":
-            admin_cost = Decimal(str(getattr(sys_config, 'netts_cost_65k', 0.0) or 0.0)) + Decimal(str(sys_config.base_cost_65k or 0.0))
-            markup = Decimal(str(current_tenant.markup_65k or 0.0))
-            price = admin_cost + markup
-            order_type = "BALANCE_65K"
-            energy_amount = 65000
+        order_id = phase1["order_id"]
+        target_address = phase1["target_address"]
+        energy_amount = phase1["energy_amount"]
+        price = phase1["price"]
+
+        # 🛡️ 隔离 UI 过渡提示：Telegram 限流或消息编辑异常绝不中断后续真实发货 (F-03)
+        try:
+            await call.message.edit_text("⏳ <b>订单生成完毕，正在向波场主网下发能量，请稍候约 3-10 秒...</b>", parse_mode="HTML")
+        except Exception as ui_err:
+            logging.warning("⚠️ [User] 订单 #%s 过渡文案 edit_text 失败（不影响继续发货）: %s", order_id, ui_err)
+        try:
+            await call.answer()
+        except Exception:
+            pass
+
+        # 外部 Netts 三态请求（零数据库事务占用，附带官方文档 X-Idempotency-Key）
+        dispatch_result = await delegate_energy(
+            target_address=target_address,
+            amount=energy_amount,
+            order_id=order_id,
+        )
+
+        # Phase 2 短事务：原子分润 / MANUAL_REVIEW / 明确失败退款
+        settlement = await settle_balance_energy_order(
+            AsyncSessionLocal,
+            order_id=order_id,
+            dispatch_result=dispatch_result,
+        )
+        outcome = settlement.get("outcome")
+
+        if outcome == "success":
+            final_text = (
+                "✅ <b>能量派发成功！</b>\n\n"
+                f"🎯 <b>接收地址</b>：<code>{target_address}</code>\n"
+                f"⚡ <b>到账额度</b>：{energy_amount} 能量\n"
+                "<i>您的能量已极速到账，快去体验免手续费转账吧！</i>"
+            )
+        elif outcome == "commit_failed_after_delivery":
+            final_text = (
+                "✅ <b>能量已向波场主网派发！</b>\n\n"
+                f"🎯 <b>接收地址</b>：<code>{target_address}</code>\n"
+                f"⚡ <b>到账额度</b>：{energy_amount} 能量\n"
+                f"ℹ️ <i>账单同步稍有延迟（单号 #{order_id}），无需重复下单，系统将自动或人工核对入账。</i>"
+            )
+        elif outcome in ("manual_review", "manual_review_error"):
+            final_text = (
+                "⚠️ <b>订单进入人工确认</b>\n\n"
+                f"🔖 订单号：<code>#{order_id}</code>\n"
+                "原因：上游网络超时或响应不确定。\n\n"
+                "为避免上游已发货但系统误退款，资金暂时冻结在本订单中。请联系平台客服核对，确认失败后再退款。"
+            )
+        elif outcome == "refunded":
+            final_text = (
+                "❌ <b>能量派发失败，已为您全额退款！</b>\n\n"
+                f"💰 <b>退回金额</b>：{float(price):g} TRX 已安全返回您的账户余额。\n\n"
+                "<i>上游能量池可能暂时拥堵或无库存，请稍后重新尝试租用。</i>"
+            )
+        elif outcome == "already_settled":
+            final_text = f"⚠️ <b>订单 #{order_id} 状态已更新，请前往个人中心查看最新结果。</b>"
         else:
-            admin_cost = Decimal(str(getattr(sys_config, 'netts_cost_131k', 0.0) or 0.0)) + Decimal(str(sys_config.base_cost_131k or 0.0))
-            markup = Decimal(str(current_tenant.markup_131k or 0.0))
-            price = admin_cost + markup
-            order_type = "BALANCE_131K"
-            energy_amount = 131000
-
-        # 4. 余额防穿仓预检
-        if user.balance < price:
-            await call.answer(
-                f"❌ 余额不足！\n\n本次需要：{float(price):g} TRX\n当前余额：{float(user.balance):g} TRX\n\n请先点击【💰 充值帐户】充值！",
-                show_alert=True
+            final_text = (
+                f"⚠️ <b>订单 #{order_id} 结算出现异常，请联系客服核实账单，请勿重复下单。</b>"
             )
-            return
 
         try:
-            # 5. 【核心安全机制】：采用原子级 Update 语句进行乐观锁扣费，防止高并发将余额扣成负数
-            from sqlalchemy import update
-            stmt = update(User).where(
-                User.id == user.id, 
-                User.balance >= price
-            ).values(
-                balance=User.balance - price,
-                total_orders=User.total_orders + 1,
-                total_spent_trx=User.total_spent_trx + price
-            )
-            result = await session.execute(stmt)
-            
-            # 如果影响行数为 0，说明在并发期间余额已不足
-            if result.rowcount == 0:
-                await call.answer("❌ 扣费失败：账户余额不足或系统拥堵！", show_alert=True)
-                await session.rollback()
-                return
-                
-            # 6. 生成并记录租用订单
-            from models import EnergyOrder
-            new_order = EnergyOrder(
-                tenant_id=current_tenant.id,
-                user_id=user.id,
-                order_type=order_type,
-                target_address=default_address.address,
-                admin_base_cost=admin_cost,
-                tenant_markup=markup,
-                total_user_deducted=price,
-                status='PROCESSING'  # 状态设为处理中
-            )
-            session.add(new_order)
-            
-            # 统一提交强一致性事务
-            await session.commit()
-            
-            # 7. 刷新 UI 提供前端过渡反馈
-            await call.message.edit_text("⏳ <b>订单生成完毕，正在向波场主网下发能量，请稍候约 3-10 秒...</b>", parse_mode="HTML")
-            await call.answer()
-
-            # ========================================================
-            # ========================================================
-            # 8. Netts 派发接口接入与失败退款防客诉闭环
-            # ========================================================
+            await call.message.edit_text(final_text, parse_mode="HTML")
+        except Exception:
             try:
-                # 真实调用 Netts API 请求能量派发
-                result = await delegate_energy(
-                    target_address=default_address.address, 
-                    amount=energy_amount
-                )
-                
-                if result["success"]:
-                    # 发货成功：更新订单状态为大写成功
-                    new_order.status = 'SUCCESS'
-                    
-                    # ====== 💰 SaaS 租户精准分润逻辑开始 ======
-                    try:
-                        # 租户的真实纯利润，即为函数顶部已计算好的 markup 变量 (Decimal 格式)
-                        # 它已天然剔除 Netts 进货成本与超管固定抽水
-                        tenant_profit = markup
-                        
-                        # 结算入账至租户的利润余额 (profit_balance)
-                        if tenant_profit > Decimal("0"):
-                            # 重新获取租户记录以防止并发覆盖
-                            from models import Tenant
-                            active_tenant = await session.get(Tenant, current_tenant.id)
-                            if active_tenant:
-                                active_tenant.profit_balance = active_tenant.profit_balance + tenant_profit
-                    except Exception as profit_err:
-                        import logging
-                        logging.warning(f"⚠️ [分润失败预警] 订单 {new_order.id} 分润核算异常: {profit_err}")
-                    # ====== 💰 SaaS 租户精准分润逻辑结束 ======
-
-                    # 统一提交订单状态更新与分润资金事务
-                    await session.commit()
-                    
-                    success_msg = (
-                        "✅ <b>能量派发成功！</b>\n\n"
-                        f"🎯 <b>接收地址</b>：<code>{default_address.address}</code>\n"
-                        f"⚡ <b>到账额度</b>：{energy_amount} 能量\n"
-                        "<i>您的能量已极速到账，快去体验免手续费转账吧！</i>"
-                    )
-                    await call.message.edit_text(success_msg, parse_mode="HTML")
-                else:
-                    if result.get("uncertain"):
-                        await session.rollback()
-                        locked_order = await session.scalar(
-                            select(EnergyOrder).where(
-                                EnergyOrder.id == new_order.id,
-                                EnergyOrder.status == 'PROCESSING'
-                            ).with_for_update()
-                        )
-                        if locked_order:
-                            locked_order.status = 'MANUAL_REVIEW'
-                            await session.commit()
-                        await call.message.edit_text(
-                            "⚠️ <b>订单进入人工确认</b>\n\n"
-                            f"原因：{result.get('msg', '上游返回不确定')}\n\n"
-                            "为避免上游已发货但系统误退款，资金暂时冻结在本订单中。请联系平台客服核对，确认失败后再退款。",
-                            parse_mode="HTML"
-                        )
-                        return
-
-                    # 如果上游明确返回失败，抛出异常交由下方的退款中心处理
-                    raise Exception(result["msg"])
-                    
-            except Exception as dispatch_err:
-                # 🚨 触发核心退款回滚机制（此时钱已被扣除，必须安全加回去）
-                await session.rollback()  # 确保清理掉未提交的脏状态
-
-                locked_order = await session.scalar(
-                    select(EnergyOrder).where(
-                        EnergyOrder.id == new_order.id,
-                        EnergyOrder.status == 'PROCESSING'
-                    ).with_for_update()
-                )
-                if not locked_order:
-                    await call.message.edit_text(
-                        "⚠️ <b>订单状态已经被处理，请勿重复操作。</b>",
-                        parse_mode="HTML"
-                    )
-                    return
-
-                locked_order.status = 'FAILED_REFUNDED'
-
-                # 重新拉取用户记录，防止并发导致的覆盖写
-                refund_user = await session.scalar(
-                    select(User).where(User.id == user.id).with_for_update()
-                )
-                if refund_user:
-                    # 完美原路退回资金，并抹除这笔失败的消费统计
-                    refund_user.balance = refund_user.balance + price
-                    refund_user.total_orders = refund_user.total_orders - 1
-                    refund_user.total_spent_trx = refund_user.total_spent_trx - price
-                    
-                # 强一致性提交退款事务
-                await session.commit()
-                
-                fail_msg = (
-                    "❌ <b>能量派发失败，已为您全额退款！</b>\n\n"
-                    f"⚠️ <b>失败原因</b>：{str(dispatch_err)}\n"
-                    f"💰 <b>退回金额</b>：{float(price):g} TRX 已安全返回您的账户余额。\n\n"
-                    "<i>上游能量池可能暂时拥堵或无库存，请稍后重新尝试租用。</i>"
-                )
-                await call.message.edit_text(fail_msg, parse_mode="HTML")
-                
-                # 直接 return，终止执行，避免触发最外层的大回滚报错
-                return
-            # ========================================================
-            
-        except Exception as e:
-            await session.rollback()
-            await call.answer(f"❌ 系统结算异常，交易已安全回滚：{str(e)}", show_alert=True)
+                await call.message.answer(final_text, parse_mode="HTML")
+            except Exception:
+                pass
     # 3. 地址管理：响应底部菜单的 F.text == "📍 地址管理" (严格对齐 models.py 字段)
     @router.message(StateFilter('*'), F.text == "📍 地址管理")
     async def cmd_address_manage_handler(message: Message, current_tenant, session: AsyncSession):

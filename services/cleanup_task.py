@@ -323,10 +323,19 @@ async def expire_and_prune_stale_orders(session: AsyncSession, now: Optional[dat
     return stats
 
 
-async def finalize_stale_special_orders(session: AsyncSession, now: Optional[datetime] = None) -> int:
+async def finalize_stale_special_orders(
+    session: AsyncSession,
+    now: Optional[datetime] = None,
+    bot=None,
+) -> int:
+    """
+    超时处理中订单（同时覆盖 DIRECT_SPECIAL* 与 BALANCE_*）统一转入 MANUAL_REVIEW，
+    绝不在结果未知时自动退还代理本金或用户余额（修复 F-05、F-17、NEW-01）。
+    """
     now = now or datetime.utcnow()
     timeout_threshold = now - timedelta(seconds=SPECIAL_ORDER_TIMEOUT_SECONDS)
-    total_closed = 0
+    total_moved = 0
+    moved_order_ids: list[int] = []
 
     while True:
         stale_orders = (
@@ -334,35 +343,59 @@ async def finalize_stale_special_orders(session: AsyncSession, now: Optional[dat
                 select(EnergyOrder)
                 .where(
                     EnergyOrder.status == "PROCESSING",
-                    EnergyOrder.order_type.in_(["DIRECT_SPECIAL", "DIRECT_SPECIAL_65K", "DIRECT_SPECIAL_131K"]),
+                    EnergyOrder.order_type.in_(
+                        [
+                            "DIRECT_SPECIAL",
+                            "DIRECT_SPECIAL_65K",
+                            "DIRECT_SPECIAL_131K",
+                            "BALANCE_65K",
+                            "BALANCE_131K",
+                        ]
+                    ),
                     EnergyOrder.created_at < timeout_threshold,
                 )
                 .limit(ORDER_BATCH_SIZE)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).scalars().all()
         if not stale_orders:
             break
 
         for order in stale_orders:
-            refund_amount = _to_decimal(order.admin_base_cost)
-            if order.tenant_id and order.tenant_id > 0 and refund_amount > 0:
-                tenant = await session.scalar(
-                    select(Tenant).where(Tenant.id == order.tenant_id).with_for_update()
-                )
-                if tenant:
-                    tenant.deposit_balance = _to_decimal(tenant.deposit_balance) + refund_amount
-                    order.status = "FAILED_REFUNDED"
-                    continue
-                logging.error(f"❌ [Cleanup Cron] 特价超时订单 #{order.id} 找不到租户 #{order.tenant_id}，改为静默关闭。")
-
-            order.status = "FAILED_SILENT"
+            order.status = "MANUAL_REVIEW"
+            moved_order_ids.append(order.id)
 
         await session.commit()
-        total_closed += len(stale_orders)
+        total_moved += len(stale_orders)
         await asyncio.sleep(0.05)
 
-    return total_closed
+    if moved_order_ids:
+        logging.warning(
+            "⚠️ [Cleanup Cron] 共将 %d 笔超时 PROCESSING 订单转入 MANUAL_REVIEW 待人工核对: %s",
+            total_moved,
+            moved_order_ids[:20],
+        )
+        if bot is not None:
+            try:
+                from config import SUPER_ADMIN_ID
+                await bot.send_message(
+                    chat_id=SUPER_ADMIN_ID,
+                    text=(
+                        f"⚠️ <b>【发货超时巡检预警】</b>\n\n"
+                        f"系统发现 <b>{total_moved}</b> 笔超过 {SPECIAL_ORDER_TIMEOUT_SECONDS} 秒仍处于 PROCESSING 的能量订单，"
+                        f"已安全转入 <code>MANUAL_REVIEW</code> 待核对（未自动退款）。\n"
+                        f"订单 ID 示例：<code>{', '.join(str(i) for i in moved_order_ids[:10])}</code>"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+    return total_moved
+
+
+reconcile_stale_processing_orders = finalize_stale_special_orders
 
 
 async def purge_processed_tx_history(session: AsyncSession, now: Optional[datetime] = None) -> int:

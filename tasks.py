@@ -21,11 +21,19 @@ async def fetch_netts_prices() -> tuple[Decimal, Decimal] | None:
                     break
             
             if current_price_sun is not None:
+                if not current_price_sun.is_finite() or current_price_sun <= 0:
+                    logging.error("❌ [进货价格巡航] 上游返回非正数单价 %s，拒绝覆盖底价！", current_price_sun)
+                    return None
+
                 raw_65k = (current_price_sun / Decimal("1000000")) * Decimal("65000")
                 cost_65k = raw_65k.quantize(Decimal('0.01'), rounding=ROUND_UP)
                 
                 raw_131k = (current_price_sun / Decimal("1000000")) * Decimal("131000")
                 cost_131k = raw_131k.quantize(Decimal('0.01'), rounding=ROUND_UP)
+
+                if cost_65k <= 0 or cost_131k <= 0:
+                    logging.error("❌ [进货价格巡航] 折算成本非法 (65K=%s, 131K=%s)，拒绝写入！", cost_65k, cost_131k)
+                    return None
                 
                 return cost_65k, cost_131k
     except Exception as e:
@@ -47,6 +55,10 @@ async def auto_update_netts_price(session_maker):
             
             if prices is not None:
                 netts_65k, netts_131k = prices
+                if netts_65k <= 0 or netts_131k <= 0:
+                    logging.error("❌ [进货价格巡航] 拒绝写入非正数成本价 (65K=%s, 131K=%s)", netts_65k, netts_131k)
+                    await asyncio.sleep(60)
+                    continue
                 
                 # 2. 异步刷写数据库 SystemConfig (仅更新 netts_cost，保留 base_cost)
                 async with session_maker() as session:
@@ -62,6 +74,8 @@ async def auto_update_netts_price(session_maker):
                     
                 logging.info(f"🔄 [进货价格巡航] 自动同步成功：65K成本={netts_65k:.2f} TRX, 131K成本={netts_131k:.2f} TRX")
                 
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logging.error(f"❌ [进货价格巡航] 遭遇异常 (已隔离继续运行): {str(e)}")
             

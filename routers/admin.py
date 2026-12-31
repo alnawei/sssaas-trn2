@@ -1473,77 +1473,95 @@ async def fetch_manual_review_orders(call: CallbackQuery, session: AsyncSession)
 
 @admin_router.callback_query(F.data.startswith("admin_energy_review:"))
 async def handle_energy_review_action(call: CallbackQuery, session: AsyncSession):
+    from services.energy_service import resolve_manual_review_order
+
     parts = call.data.split(":")
     if len(parts) != 3:
         return await call.answer("参数错误。", show_alert=True)
 
     action = parts[1]
-    order_id = int(parts[2])
-
-    order = await session.scalar(
-        select(EnergyOrder).where(EnergyOrder.id == order_id).with_for_update()
-    )
-    if not order:
-        return await call.answer("找不到该订单。", show_alert=True)
-
-    if order.status != 'MANUAL_REVIEW':
-        return await call.answer(f"该订单已被处理，当前状态：{order.status}", show_alert=True)
+    try:
+        order_id = int(parts[2])
+    except ValueError:
+        return await call.answer("订单编号非法。", show_alert=True)
 
     try:
-        if action == "success":
-            tenant = None
-            if order.tenant_markup and order.tenant_markup > 0:
-                tenant = await session.scalar(
-                    select(Tenant).where(Tenant.id == order.tenant_id).with_for_update()
-                )
-            mark_manual_review_success(order, tenant)
-            await session.commit()
-            await call.message.edit_text(
-                f"✅ <b>订单 #{order.id} 已确认成功。</b>\n状态已更新为 <code>SUCCESS</code>。",
-                parse_mode="HTML"
-            )
-            await call.answer("已确认成功。")
-            return
+        result = await resolve_manual_review_order(session, order_id=order_id, action=action)
+        if not result.get("ok"):
+            await session.rollback()
+            return await call.answer(result.get("error", "处理失败。"), show_alert=True)
 
-        if action == "refund":
-            if not order.user_id:
-                return await call.answer("该订单没有用户 ID，无法自动退款，请手工处理。", show_alert=True)
-
-            user = await session.scalar(
-                select(User).where(User.id == order.user_id).with_for_update()
-            )
-            if not user:
-                return await call.answer("找不到用户记录，无法自动退款。", show_alert=True)
-
-            refund_amount = mark_order_refunded(order)
-            refund_user_balance(user, refund_amount)
-            await session.commit()
-
-            await call.message.edit_text(
-                f"❌ <b>订单 #{order.id} 已确认失败并退款。</b>\n"
-                f"💰 已退回：<b>{format_amount(refund_amount)} TRX</b>",
-                parse_mode="HTML"
-            )
-            try:
-                await call.bot.send_message(
-                    chat_id=user.tg_user_id,
-                    text=(
-                        "⚠️ <b>订单人工核对完成</b>\n\n"
-                        f"您的能量订单 #{order.id} 已确认发货失败，"
-                        f"<code>{format_amount(refund_amount)}</code> TRX 已退回余额。"
-                    ),
-                    parse_mode="HTML"
-                )
-            except Exception:
-                pass
-
-            await call.answer("已退款。")
-            return
-
-        await call.answer("未知操作。", show_alert=True)
+        await session.commit()
     except Exception as e:
         await session.rollback()
-        await call.answer(f"处理失败，已回滚：{str(e)}", show_alert=True)
+        logging.error("❌ [Admin] 人工复核订单 #%s 提交失败: %s", order_id, e, exc_info=True)
+        return await call.answer("处理失败，已回滚，请稍后重试。", show_alert=True)
+
+    if action == "success":
+        try:
+            await call.message.edit_text(
+                f"✅ <b>订单 #{order_id} ({result['order_type']}) 已确认成功。</b>\n"
+                f"状态已更新为 <code>SUCCESS</code>。",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        await call.answer("已确认成功。")
+        return
+
+    refund_amount = result.get("refund_amount", Decimal("0"))
+    refund_target = result.get("refund_target")
+    if refund_target == "user_balance":
+        summary_line = f"💰 已退回散客余额：<b>{format_amount(refund_amount)} TRX</b>"
+    elif refund_target == "tenant_deposit":
+        summary_line = f"💰 已退回代理进货本金：<b>{format_amount(refund_amount)} TRX</b>"
+    else:
+        summary_line = "ℹ️ 全局直营订单已标记为 <code>FAILED_SILENT</code>，如需退还链上买家请线下处理。"
+
+    try:
+        await call.message.edit_text(
+            f"❌ <b>订单 #{order_id} ({result['order_type']}) 已确认失败并处理完成。</b>\n{summary_line}",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    notify = result.get("notify")
+    if notify:
+        try:
+            if notify["channel"] == "sub_bot":
+                sub_info = bot_manager._running_bots.get(notify["tenant_id"])
+                if sub_info:
+                    sub_bot = sub_info[0]
+                    await sub_bot.send_message(
+                        chat_id=notify["tg_user_id"],
+                        text=(
+                            "⚠️ <b>订单人工核对完成</b>\n\n"
+                            f"您的能量订单 #{order_id} 已确认发货失败，"
+                            f"<code>{format_amount(notify['amount'])}</code> TRX 已退回账户余额。"
+                        ),
+                        parse_mode="HTML",
+                    )
+                else:
+                    logging.warning(
+                        "⚠️ [Admin] 租户 #%s 子机器人未运行，无法向散客 %s 发送退款通知。",
+                        notify["tenant_id"],
+                        notify["tg_user_id"],
+                    )
+            elif notify["channel"] == "master_bot":
+                await call.bot.send_message(
+                    chat_id=notify["tg_user_id"],
+                    text=(
+                        "⚠️ <b>特价直转订单人工核对完成</b>\n\n"
+                        f"订单 #{order_id} 已确认发货失败，扣除的进货本金 "
+                        f"<code>{format_amount(notify['amount'])}</code> TRX 已退回您的本金账户。"
+                    ),
+                    parse_mode="HTML",
+                )
+        except Exception as notify_err:
+            logging.warning("⚠️ [Admin] 人工退款通知发送失败 (order #%s): %s", order_id, notify_err)
+
+    await call.answer("处理完成。")
 
 # =====================================================================
 # ==================== 5. 封禁、调账与底层成本动态调节 ====================

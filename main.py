@@ -221,6 +221,17 @@ async def main():
             await asyncio.gather(*pending_tasks, return_exceptions=True)
             logging.info(f"✅ {len(pending_tasks)} 个后台挂起任务已彻底交接并终止。")
 
+        try:
+            from services.runtime_tasks import runtime_tasks
+            await runtime_tasks.drain(timeout=15.0)
+        except Exception as rt_err:
+            logging.warning("⚠️ 等待后台发货任务收尾异常: %s", rt_err)
+
+        try:
+            await netts_api.close_http_session()
+        except Exception as http_err:
+            logging.warning("⚠️ 关闭 Netts HTTP 会话异常: %s", http_err)
+
         if redis_client is not None:
             try:
                 await redis_client.aclose()
