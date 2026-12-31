@@ -1,47 +1,43 @@
 # 测试说明
 
-这些测试分两类：
+本项目自动化测试覆盖五大层次：
 
-- 单元测试：不连接真实 Telegram、MySQL 或 Netts。
-- 集成测试：连接一个专用测试数据库，真实创建表、插入数据、提交事务并检查状态流转。
+1. **纯单元测试 (`tests/test_*.py`)**：不连接真实 Telegram、MySQL、Redis 或 Netts。
+2. **数据库集成测试 (`tests/integration/test_*.py`)**：连接本机专用 MariaDB/MySQL 测试库，真实建表、执行事务、行锁与财务汇总。
+3. **并发竞态测试 (`tests/integration/test_concurrency_and_faults.py`)**：多协程独立 `AsyncSession` 压测单实例锁、并发核销、并发分润与提现、并发激活码与克隆单重放、并发尾数分配。
+4. **故障注入测试 (`tests/test_security_and_unit.py` & `tests/integration/test_concurrency_and_faults.py`)**：TronGrid 第 2 页 429、1200 笔同毫秒粉尘交易分页、Netts 超时/503/断连、发货成功但 DB commit 失败、Telegram `edit_text` 抛错、Redis 断连分层降级、单租户 Token 解密失败隔离、失锁停服。
+5. **安全回归测试 (`tests/integration/test_security_regression.py` & `tests/test_security_and_unit.py`)**：IDOR、跨租户/封禁穿透、特价地址劫持与 Base58 大小写敏感、非法回调重放、过期微充拒收、零价下单拦截、金额精度与零金额提现绕过、日志凭据脱敏、SSRF 拦截、防重复入账与重复退款。
 
-## 安装测试依赖
+## 安装测试与安全扫描依赖
 
 ```bash
-pip install -r requirements.txt -r requirements-dev.txt
+pip install -r requirements.lock -r requirements-dev.txt
 ```
 
 ## 运行单元测试
 
 ```bash
-pytest tests/test_*.py
+pytest -v tests/test_*.py
 ```
 
-覆盖：
+## 运行数据库集成、并发与安全测试
 
-- TRON 地址 Base58Check 校验。
-- 上游发货接口返回成功、明确失败、HTTP 503、超时的分类。
-- 人工确认成功后的租户利润入账。
-- 人工确认失败退款后的用户余额和消费统计回滚。
-
-## 运行集成测试
-
-集成测试必须使用专用测试库，不能使用生产库。`TEST_DATABASE_URL` 必须包含 `test` 字样，否则测试会自动跳过。
+测试连接护栏 (`tests/integration/conftest.py`) 强制要求：
+- 数据库主机必须为本地回环地址（`127.0.0.1` / `localhost` / `::1`）；
+- 数据库名称必须包含 `test`；
+- 必须使用专用非 `root` 测试账号。
 
 示例：
 
 ```bash
-mysql -u root -p -e "CREATE DATABASE bot_test DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;"
-export TEST_DATABASE_URL='mysql+aiomysql://bot:你的密码@127.0.0.1:3306/bot_test?charset=utf8mb4'
-pytest tests/integration
+mariadb -u root -e "CREATE DATABASE nlbot_audit_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE USER 'nlbot_test'@'127.0.0.1' IDENTIFIED BY 'LocalTestPass_2026!'; GRANT ALL PRIVILEGES ON nlbot_audit_test.* TO 'nlbot_test'@'127.0.0.1'; FLUSH PRIVILEGES;"
+export TEST_DATABASE_URL='mysql+aiomysql://nlbot_test:LocalTestPass_2026!@127.0.0.1:13306/nlbot_audit_test?charset=utf8mb4'
+pytest -v tests/
 ```
 
-覆盖：
+## 静态分析与依赖安全审计
 
-- TRX 充值订单是否能给用户余额入账。
-- 同一个 tx_hash 是否不会重复入账。
-- 同金额待支付订单是否只会核销一笔，防止重复上分。
-- SaaS USDT 付款是否把订单变成 `PAID`。
-- 失败退款是否按订单状态做到幂等，避免重复退款。
-- 上游结果未知是否能把订单转入 `MANUAL_REVIEW`。
-- 人工确认成功是否补记租户利润。
+```bash
+ruff check .
+pip-audit -r requirements.lock
+```

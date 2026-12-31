@@ -1,6 +1,6 @@
 -- xinnnnnn full schema
 -- Fresh-install schema for MySQL/MariaDB.
--- Includes the fixes from 001_fix_deposit_precision_and_user_unique.sql.
+-- Includes all audited security & schema migrations M-01 through M-06.
 
 SET SQL_MODE = "NO_AUTO_VALUE_ON_ZERO";
 START TRANSACTION;
@@ -29,6 +29,9 @@ CREATE TABLE `block_scan_pointers` (
   `last_scanned_block` bigint(20) NOT NULL,
   `address` varchar(64) DEFAULT NULL,
   `asset_type` varchar(16) DEFAULT NULL,
+  `next_fingerprint` varchar(255) DEFAULT NULL,
+  `snapshot_max_ts` bigint(20) DEFAULT NULL,
+  `checkpoint_node_id` int(11) DEFAULT NULL,
   `updated_at` datetime DEFAULT NULL,
   PRIMARY KEY (`job_name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -63,7 +66,8 @@ CREATE TABLE `system_configs` (
 CREATE TABLE `tenants` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `owner_tg_id` bigint(20) NOT NULL,
-  `bot_token` varchar(128) NOT NULL,
+  `bot_token` varchar(512) NOT NULL,
+  `bot_token_hash` varchar(64) DEFAULT NULL,
   `deposit_balance` decimal(18,6) DEFAULT 0.000000,
   `profit_balance` decimal(18,6) DEFAULT 0.000000,
   `withdraw_address` varchar(34) DEFAULT NULL,
@@ -73,8 +77,9 @@ CREATE TABLE `tenants` (
   `markup_65k` decimal(18,6) DEFAULT 0.000000,
   `markup_131k` decimal(18,6) DEFAULT 0.000000,
   `has_special_energy_right` tinyint(1) DEFAULT 0,
+  `special_expire_time` datetime DEFAULT NULL COMMENT '特价插件独立到期时间',
   `show_special_energy` tinyint(1) DEFAULT 1,
-  `special_energy_address` varchar(34) DEFAULT NULL,
+  `special_energy_address` varchar(34) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   `markup_special` decimal(18,6) DEFAULT 0.000000,
   `created_at` datetime DEFAULT NULL,
   `is_banned` tinyint(1) DEFAULT 0,
@@ -83,7 +88,8 @@ CREATE TABLE `tenants` (
   `special_energy_duration` varchar(10) NOT NULL DEFAULT '1h' COMMENT '特价能量下发时效',
   PRIMARY KEY (`id`),
   UNIQUE KEY `owner_tg_id` (`owner_tg_id`),
-  UNIQUE KEY `bot_token` (`bot_token`)
+  UNIQUE KEY `uq_tenants_bot_token_hash` (`bot_token_hash`),
+  UNIQUE KEY `uq_tenants_special_energy_address` (`special_energy_address`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 CREATE TABLE `users` (
@@ -116,7 +122,8 @@ CREATE TABLE `user_receive_addresses` (
 CREATE TABLE `micro_deposit_orders` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
   `tenant_id` int(11) NOT NULL,
-  `user_id` bigint(20) NOT NULL,
+  `user_id` bigint(20) DEFAULT NULL,
+  `order_scope` varchar(24) NOT NULL DEFAULT 'USER_BALANCE' COMMENT '充值归属: USER_BALANCE/TENANT_DEPOSIT',
   `base_amount` int(11) NOT NULL,
   `fractional_amount` decimal(4,3) NOT NULL,
   `expected_amount` decimal(10,3) NOT NULL,
@@ -126,6 +133,7 @@ CREATE TABLE `micro_deposit_orders` (
   `expired_at` datetime NOT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_micro_deposit_status_amount` (`status`,`expected_amount`),
+  KEY `idx_micro_deposit_scope_status` (`order_scope`,`status`,`expired_at`),
   KEY `idx_micro_deposit_expired_at` (`expired_at`),
   KEY `idx_micro_deposit_created_at` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -204,20 +212,43 @@ CREATE TABLE `saas_orders` (
   `days` varchar(32) NOT NULL,
   `price` decimal(10,2) NOT NULL,
   `status` varchar(32) DEFAULT 'PENDING',
+  `tx_hash` varchar(64) DEFAULT NULL,
   `created_at` datetime DEFAULT current_timestamp(),
   PRIMARY KEY (`id`),
   KEY `idx_saas_status_price` (`status`,`price`),
   KEY `idx_saas_created_at` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
+CREATE TABLE `balance_audit_logs` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `idempotency_key` varchar(128) NOT NULL COMMENT '幂等防重键',
+  `operator_type` varchar(24) NOT NULL COMMENT '操作人类型: admin/system/scanner/user/tenant',
+  `operator_id` bigint(20) DEFAULT NULL COMMENT '操作人 Telegram ID（系统任务可空）',
+  `tenant_id` int(11) NOT NULL DEFAULT 0,
+  `user_id` bigint(20) DEFAULT NULL,
+  `account_type` varchar(32) NOT NULL COMMENT '账户科目: TENANT_DEPOSIT/TENANT_PROFIT/USER_BALANCE',
+  `delta_amount` decimal(18,6) NOT NULL COMMENT '变动金额（正增负减）',
+  `balance_before` decimal(18,6) NOT NULL COMMENT '变动前余额',
+  `balance_after` decimal(18,6) NOT NULL COMMENT '变动后余额',
+  `ref_order_type` varchar(32) DEFAULT NULL COMMENT '关联单据类型',
+  `ref_order_id` bigint(20) DEFAULT NULL COMMENT '关联单据ID',
+  `reason` varchar(255) NOT NULL COMMENT '变动原因说明',
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_balance_audit_idempotency_key` (`idempotency_key`),
+  KEY `idx_balance_audit_tenant_created` (`tenant_id`,`created_at`),
+  KEY `idx_balance_audit_ref` (`ref_order_type`,`ref_order_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
 CREATE TABLE `tron_api_nodes` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
-  `api_key` varchar(128) NOT NULL,
+  `api_key` varchar(512) NOT NULL,
   `rpc_url` varchar(255) DEFAULT 'https://api.trongrid.io',
   `weight` int(11) DEFAULT 10,
   `is_active` tinyint(1) DEFAULT 1,
   `fail_count` int(11) DEFAULT 0,
   `last_used_at` datetime DEFAULT NULL,
+  `cooldown_until` datetime DEFAULT NULL,
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 

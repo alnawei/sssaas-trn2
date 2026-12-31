@@ -1,0 +1,31 @@
+# Reproducible runtime dependency lockfile verified with pip-audit (0 known vulnerabilities)
+# Generated from verified Python 3.12 test environment for sssaas-trn2 (Batch 7 / F-37)
+aiofiles==25.1.0
+aiogram==3.34.0
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.5
+aiomysql==0.3.2
+aiosignal==1.4.0
+annotated-types==0.9.0
+APScheduler==3.11.4
+attrs==26.1.0
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+cryptography==51.0.1
+frozenlist==1.8.0
+greenlet==3.5.6
+idna==3.22
+magic-filter==1.0.12
+multidict==7.3.0
+propcache==0.5.4
+pycparser==3.12
+pydantic==2.14.4
+pydantic_core==2.50.5
+PyMySQL==1.2.4
+redis==8.2.1
+SQLAlchemy==2.1.10
+typing_extensions==4.16.0
+typing-inspection==0.4.5
+tzlocal==5.4.5
+yarl==1.25.1

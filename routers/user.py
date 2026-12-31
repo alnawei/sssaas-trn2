@@ -1,10 +1,8 @@
 # routers/user.py
 
 import json
-import random
-import asyncio
 from decimal import Decimal
-from datetime import datetime, timedelta
+from datetime import timedelta
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
@@ -16,56 +14,14 @@ from aiogram.fsm.state import State, StatesGroup
 from filters.role import RoleFilter
 from netts_api import delegate_energy
 # 必须确保导入了 SaasOrder 和 SystemConfig
-from models import SystemConfig, Tenant, User, UserReceiveAddress, MicroDepositOrder, EnergyOrder, SaaSOrder
+from models import SystemConfig, Tenant, User, UserReceiveAddress, EnergyOrder, SaaSOrder
 # 导入您项目对应的模型与统一的主回复键盘构建器
 from config import SAAS_BOT_URL
 from keyboards.reply import build_user_main_keyboard
-from sqlalchemy import select, desc, text
-from tron_scanner import handle_balance_purchase
+from sqlalchemy import select, desc
 from tron_utils import is_valid_tron_address
-import re  # 👈 追加这行：导入正则表达式模块
 import logging
-from sqlalchemy import text
-import traceback
 
-async def acquire_mysql_lock(session: AsyncSession, lock_name: str, timeout: int = 3) -> bool:
-    """
-    高并发 MySQL 悲观锁获取引擎 (SRE 级防抖版)
-    """
-    try:
-        result = await session.execute(
-            text("SELECT GET_LOCK(:name, :timeout)"), 
-            {"name": lock_name, "timeout": timeout}
-        )
-        is_acquired = result.scalar() == 1
-        if is_acquired:
-            logging.info(f"🔒 [MySQL Lock] 成功获取底层防撞锁: {lock_name}")
-        else:
-            logging.warning(f"⚠️ [MySQL Lock] 获取锁失败(被其他排队进程占用): {lock_name}")
-        return is_acquired
-    except Exception as e:
-        logging.error(f"❌ [MySQL Lock] 获取锁时发生致命异常: {e}")
-        return False
-
-
-async def release_mysql_lock(session: AsyncSession, lock_name: str) -> None:
-    """
-    高并发 MySQL 悲观锁释放引擎 (SRE 级探针版)
-    """
-    try:
-        result = await session.execute(
-            text("SELECT RELEASE_LOCK(:name)"), 
-            {"name": lock_name}
-        )
-        res = result.scalar()
-        if res == 1:
-            logging.info(f"🔓 [MySQL Lock] 成功释放底层防撞锁: {lock_name}")
-        elif res == 0:
-            logging.error(f"🚨 [MySQL Lock 严重泄漏] 释放失败：当前连接未持有该锁！(大概率是因为在 commit/rollback 后调用导致连接回池): {lock_name}")
-        else:
-            logging.warning(f"⚠️ [MySQL Lock] 释放失败：该锁不存在: {lock_name}")
-    except Exception as e:
-        logging.error(f"❌ [MySQL Lock] 释放锁时发生异常: {e}")
 
 
 # =========================================================
@@ -131,37 +87,45 @@ def get_active_special_offer(sys_config, current_tenant):
     """
     返回: (show_special, special_address, price_65k, price_131k, duration_val)
     """
+    from utils.time_utils import utc_now
+
     show_special = False
     special_address = ""
     price_65k = 0.0
     price_131k = 0.0
-    duration_val = "5m" # 默认/兜底均为 5分钟
+    duration_val = "5m"  # 默认/兜底均为 5分钟
 
-    # 1. 超管全局兜底（💡 修复：剔除全局授权开关的误伤限制）
+    # 1. 超管全局兜底
     g_65k = float(getattr(sys_config, 'special_base_cost_65k', 0.0) or 0.0)
     g_131k = float(getattr(sys_config, 'special_base_cost_131k', 0.0) or 0.0)
     g_addr = getattr(sys_config, 'global_special_address', "")
 
-    # 只要超管设置了价格(>0)且填写了收款地址，全局特价即为开启状态！
     if (g_65k > 0 or g_131k > 0) and g_addr:
         show_special = True
         special_address = g_addr
         price_65k = g_65k
         price_131k = g_131k
 
-    # 2. 租户自定义覆盖 (Override)
+    # 2. 租户自定义覆盖 (严格校验独立 special_expire_time；NULL 保留 D-03 人工核定兼容)
     if current_tenant and getattr(current_tenant, 'has_special_energy_right', False):
-        t_65k = float(getattr(current_tenant, 'special_price_65k', 0.0) or 0.0)
-        t_131k = float(getattr(current_tenant, 'special_price_131k', 0.0) or 0.0)
-        t_addr = getattr(current_tenant, 'special_energy_address', "")
+        now = utc_now()
+        special_exp = getattr(current_tenant, "special_expire_time", None)
+        vip_active = (
+            (special_exp > now)
+            if special_exp is not None
+            else bool(current_tenant.expire_time and current_tenant.expire_time > now)
+        )
+        if vip_active:
+            t_65k = float(getattr(current_tenant, 'special_price_65k', 0.0) or 0.0)
+            t_131k = float(getattr(current_tenant, 'special_price_131k', 0.0) or 0.0)
+            t_addr = getattr(current_tenant, 'special_energy_address', "")
 
-        # 只有当 VIP 租户真真切切地设置了自己的价格和地址时，才覆盖超管的兜底数据
-        if (t_65k > 0 or t_131k > 0) and t_addr:
-            show_special = True
-            special_address = t_addr
-            price_65k = t_65k
-            price_131k = t_131k
-            duration_val = getattr(current_tenant, "special_energy_duration", "1h")
+            if (t_65k > 0 or t_131k > 0) and t_addr:
+                show_special = True
+                special_address = t_addr
+                price_65k = t_65k
+                price_131k = t_131k
+                duration_val = getattr(current_tenant, "special_energy_duration", "1h")
 
     return show_special, special_address, price_65k, price_131k, duration_val
 # =========================================================
@@ -296,10 +260,13 @@ def get_user_router() -> Router:
                 special_price_text = f"\n├ 2️⃣ <b>免费转 2 笔 U (131K)</b>：{spec_131k:g} TRX"
 
         # 2. 拼接 /start 完整欢迎语上半部分
+        from utils.validators import escape_html
+
+        safe_first_name = escape_html(tg_user.first_name or "用户")
         welcome_text = (
             "⚡️ <b>波场全自动能量分销系统</b>\n\n"
             "<b>👤 我的账户</b>\n"
-            f"├ 昵称：{tg_user.first_name}\n"
+            f"├ 昵称：{safe_first_name}\n"
             f"├ 编号：<code>{tg_user.id}</code>\n"
             f"├ 余额：{user_balance} TRX\n"
             f"└ 数据：{total_orders} 笔 | 共消费 {total_spent} TRX\n\n"
@@ -314,18 +281,21 @@ def get_user_router() -> Router:
             welcome_text += (
                 "<b>💥 特价能量：</b>"
                 f"{special_price_text}\n"
-                "├ 📥 <b>使用教程</b>：转账对应数量的 TRX 到下面地址，3秒后再去转 U 不扣 TRX 手续费！\n"
+                "├ 📥 <b>使用教程</b>：转账对应数量的 TRX 到下面地址，链上确认后约 1 分钟自动派发能量，再转 U 不扣 TRX 手续费！\n"
                 f"├ ⏱ <b>时效说明</b>：能量 <b>{dur_cn}</b> 内有效，到期自动收回。\n"
                 "└ ✅ <b>能量租用地址 (点击自动复制)</b>：\n"
                 f"<code>{special_address}</code>\n"
-                "   <i>(付款后立即生效，秒到不提醒)</i>\n\n"
-                "👇 💡 强烈建议您将此地址<b>【点击复制】</b>并保存至您的收藏夹，随时转账，随时秒到！\n\n"
+                "   <i>(链上固化确认后自动生效，约 1 分钟到账，静默下发不另提醒)</i>\n\n"
+                "👇 💡 强烈建议您将此地址<b>【点击复制】</b>并保存至您的收藏夹，随时转账，确认后自动派发！\n\n"
             )
-        # 获取用户默认绑定的接收地址 (对应 default_receive_address_id)
+        # 获取用户默认绑定的接收地址 (同时严格校验 user_id 归属，防 IDOR)
         default_address = None
         if current_user and current_user.default_receive_address_id:
             default_address = await session.scalar(
-                select(UserReceiveAddress).where(UserReceiveAddress.id == current_user.default_receive_address_id)
+                select(UserReceiveAddress).where(
+                    UserReceiveAddress.id == current_user.default_receive_address_id,
+                    UserReceiveAddress.user_id == current_user.id,
+                )
             )
         
         # 收尾部分：地址与提示 (自动兼容绑定状态，无地址时不加 code 复制标签)
@@ -349,15 +319,14 @@ def get_user_router() -> Router:
     # 模块 A2：“特价能量”底部回复菜单点击监听器 (独立展示特价面板)
     # =========================================================
     @router.message(StateFilter('*'), F.text == "🔥 特价能量")
-    async def cmd_special_energy_handler(message: Message, current_tenant, state: FSMContext, session: AsyncSession):
+    async def cmd_special_energy_handler(message: Message, current_tenant, state: FSMContext, session: AsyncSession, is_master_bot: bool = False):
         """
         独立响应“特价能量”按钮，仅展示纯净且对齐的特价卡片排版
         """
-        # 🛡️ 核心修复 1：防阻塞，清除可能导致“需点两次”的遗留状态机
         await state.clear()
         
-        if not current_tenant:
-            return  # 仅限子机器人调用，防御安全
+        if is_master_bot or not current_tenant:
+            return  # 仅限子机器人调用，防御跨机器人越权
             
         sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
         
@@ -388,12 +357,12 @@ def get_user_router() -> Router:
             "⚡️ <b>专属限时特价能量供应</b>\n\n"
             "<b>💥 特价能量：</b>"
             f"{special_price_text}\n"
-            "├ 📥 <b>使用教程</b>：转账对应数量的 TRX 到下面地址，3秒后再去转 U 不扣 TRX 手续费！\n"
+            "├ 📥 <b>使用教程</b>：转账对应数量的 TRX 到下面地址，链上确认后约 1 分钟自动派发能量，再转 U 不扣 TRX 手续费！\n"
             f"├ ⏱ <b>时效说明</b>：能量 <b>{dur_cn}</b> 内有效，到期自动收回。\n"
             "└ ✅ <b>能量租用地址 (点击自动复制)</b>：\n"
             f"<code>{special_address}</code>\n"
-            "   <i>(付款后立即生效，秒到不提醒)</i>\n\n"
-            "👇 💡 强烈建议您将此地址<b>【点击复制】</b>并保存至您的收藏夹，随时转账，随时秒到！"
+            "   <i>(链上固化确认后自动生效，约 1 分钟到账，静默下发不另提醒)</i>\n\n"
+            "👇 💡 强烈建议您将此地址<b>【点击复制】</b>并保存至您的收藏夹，随时转账，确认后自动派发！"
         )
 
         await message.answer(special_card_text, parse_mode="HTML")
@@ -530,104 +499,91 @@ def get_user_router() -> Router:
             pass
 
     # 3. 点击具体套餐购买，创建独立 SaaSOrder 订单并渲染收银台
-    # 3. 点击具体套餐购买，创建独立 SaaSOrder 订单并渲染收银台
     @router.callback_query(F.data.startswith("buy_pkg:"))
-    async def saas_buy_pkg_callback(call: CallbackQuery, session: AsyncSession):
+    async def saas_buy_pkg_callback(call: CallbackQuery, session: AsyncSession, is_master_bot: bool = False):
+        if not is_master_bot:
+            return await call.answer("❌ 仅可在母平台机器人中购买商铺授权。", show_alert=True)
+
         parts = call.data.split(":")
-        if len(parts) != 3: 
+        if len(parts) != 3:
             return await call.answer()
-            
-        pkg_type = parts[1] # 'clone' 或 'special'
-        day = parts[2]
-        
+
+        pkg_type = parts[1].strip()
+        day = parts[2].strip()
+
+        # 🛡️ 修复 F-12：buy_pkg 回调仅允许购买 clone 套餐；禁止非租户伪造 special 回调
+        if pkg_type != "clone":
+            return await call.answer("❌ 该入口仅支持克隆商铺授权，增值插件请从代理控制台购买。", show_alert=True)
+        if day == "_is_open" or not day.isdigit() or int(day) <= 0:
+            return await call.answer("❌ 非法的套餐参数。", show_alert=True)
+
         sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
-        
-        if pkg_type == "clone":
-            config_str = getattr(sys_config, "clone_fee_config", "{}")
-            pkg_name = "独立专属子机器人授权"
-        else:
-            config_str = getattr(sys_config, "special_auth_config", "{}")
-            pkg_name = "增值功能插件 (特价地址授权)"
-            
-        try: 
+        config_str = getattr(sys_config, "clone_fee_config", "{}")
+        pkg_name = "独立专属子机器人授权"
+
+        try:
             fee_data = json.loads(config_str)
-        except Exception: 
+        except Exception:
             fee_data = {}
-        
+
+        if not fee_data.get("_is_open", True):
+            return await call.answer("⚠️ 克隆机器人套餐购买暂时暂停开放。", show_alert=True)
+
         price = fee_data.get(day)
-        if not price:
+        if price is None:
             await call.answer("❌ 该套餐不存在或已下架，请重新选择。", show_alert=True)
             return
-            
-        day_label = f"{day}天" if str(day).isdigit() else str(day)
-        
+
         try:
-            # 1. 拦截获取主收款地址
-            if not sys_config or not sys_config.master_receive_address:
-                await call.answer("❌ 平台未配置收款地址，请联系管理员！", show_alert=True)
-                return
-                
-            master_address = sys_config.master_receive_address
-            
-            # 使用动态读取的套餐基础价格
             base_usdt_price = Decimal(str(price))
+            if not base_usdt_price.is_finite() or base_usdt_price <= 0:
+                raise ValueError
+        except Exception:
+            return await call.answer("❌ 套餐价格配置异常，请联系管理员。", show_alert=True)
 
-            # 2. 高并发防撞单：USDT 尾数碰撞拦截
-            pending_stmt = select(SaaSOrder.price).where(
-                SaaSOrder.status == "PENDING",
-                SaaSOrder.order_type == pkg_type
-            )
-            pending_res = await session.execute(pending_stmt)
-            used_prices = {row[0] for row in pending_res.all()}
+        from models import AsyncSessionLocal
+        from services.order_allocator import allocate_saas_order
 
-            final_usdt_amount = base_usdt_price
-            for i in range(1, 1000):
-                step_amount = base_usdt_price + Decimal(str(i * 0.01))
-                if step_amount not in used_prices:
-                    final_usdt_amount = step_amount
-                    break
+        day_label = f"{day}天" if str(day).isdigit() else str(day)
 
-            # 3. 干净利落的事务入库：只记录“谁要买、付多少钱”
-            new_saas_order = SaaSOrder(
-                tg_user_id=call.from_user.id,
-                order_type=pkg_type,
-                days=str(day),
-                price=final_usdt_amount,       # 唯一尾数 USDT 金额
-                status="PENDING"
-                # ⚠️ 绝对不要在这里尝试写入 bot_token 或关联 Tenant，保持字段纯净
-            )
-            session.add(new_saas_order)
-            await session.commit()
+        alloc = await allocate_saas_order(
+            AsyncSessionLocal,
+            tg_user_id=call.from_user.id,
+            order_type=pkg_type,
+            days=str(day),
+            base_price=base_usdt_price,
+        )
+        if not alloc.get("ok"):
+            return await call.answer(alloc.get("error", "❌ 订单创建失败，请稍后重试。"), show_alert=True)
 
-            # 4. 弹出 USDT 专属收银台
-            cashier_text = (
-                f"💵 <b>授权开通收银台 (USDT-TRC20)</b>\n\n"
-                f"📋 <b>订单商品</b>：🤖 {pkg_name} ({day_label})\n"
-                f"➖➖➖➖➖➖➖➖➖➖\n"
-                f"💰 <b>请转账确切的 USDT 金额（必须包含尾数）：</b>\n"
-                f"👉 <code>{final_usdt_amount}</code> <b>USDT</b>\n\n"
-                f"📥 <b>官方 TRC20 收款地址：</b>\n"
-                f"👉 <code>{master_address}</code>\n"
-                f"➖➖➖➖➖➖➖➖➖➖\n"
-                f"⚠️ <b>防掉单警告：</b>\n"
-                f"必须使用 <b>TRC20</b> 网络，且必须转入带有小数点后的<b>精确金额</b>！转错金额将无法自动到账！\n\n"
-                f"<i>⚡️ 链上确认入账后，系统将为您下发激活授权凭证，您即可一键兑换开通机器人！</i>"
-            )
-            
-            # 附带返回按钮
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔙 返回套餐列表", callback_data=f"saas_menu:{pkg_type}")]
-            ])
-            
+        final_usdt_amount = alloc["price"]
+        master_address = alloc["master_address"]
+        reuse_tip = "\nℹ️ <i>已为您复用当前有效待支付订单。</i>" if alloc.get("reused") else ""
+
+        cashier_text = (
+            f"💵 <b>授权开通收银台 (USDT-TRC20)</b>\n\n"
+            f"📋 <b>订单商品</b>：🤖 {pkg_name} ({day_label})\n"
+            f"➖➖➖➖➖➖➖➖➖➖\n"
+            f"💰 <b>请转账确切的 USDT 金额（必须包含尾数）：</b>\n"
+            f"👉 <code>{final_usdt_amount}</code> <b>USDT</b>\n\n"
+            f"📥 <b>官方 TRC20 收款地址：</b>\n"
+            f"👉 <code>{master_address}</code>\n"
+            f"➖➖➖➖➖➖➖➖➖➖\n"
+            f"⚠️ <b>防掉单警告：</b>\n"
+            f"必须使用 <b>TRC20</b> 网络，且必须转入带有小数点后的<b>精确金额</b>！转错金额将无法自动到账！\n\n"
+            f"<i>⚡️ 链上确认入账后约 1 分钟，系统将为您下发激活授权凭证，您即可一键兑换开通机器人！</i>"
+            f"{reuse_tip}"
+        )
+
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 返回套餐列表", callback_data=f"saas_menu:{pkg_type}")]
+        ])
+
+        try:
             await call.message.edit_text(cashier_text, reply_markup=kb, parse_mode="HTML")
-            await call.answer()
-
-        except Exception as err:
-            await session.rollback()
-            # 强制打印真实错误日志至控制台，防止报错被吞没
-            import traceback
-            traceback.print_exc()
-            await call.answer(f"❌ 系统异常，订单创建失败：{str(err)}", show_alert=True)
+        except TelegramBadRequest:
+            pass
+        await call.answer()
 
     # 4. 底部键盘：商业赚钱模式介绍
     @router.message(StateFilter('*'), F.text == "📖 商业赚钱模式介绍")
@@ -651,40 +607,52 @@ def get_user_router() -> Router:
         )
         await message.answer(intro_text, parse_mode="HTML")
 
-    # 5. 底部键盘：联系官方客服
+    # 5. 底部键盘：联系官方客服 (修复 NEW-08 链接格式拼接崩溃)
     @router.message(StateFilter('*'), F.text == "💁 联系官方客服")
     async def saas_contact_cs_handler(message: Message, current_tenant, session: AsyncSession):
-        if current_tenant: return 
-        
+        if current_tenant:
+            return
+        from utils.validators import escape_html, to_telegram_button_url
+
         sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
-        raw_link = sys_config.customer_service_link.split(',')[0].strip() if sys_config.customer_service_link else ""
-        
-        if raw_link.startswith("@"):
-            cs_link = f"https://t.me/{raw_link[1:]}"
-        elif raw_link and not raw_link.startswith("http"):
-            cs_link = f"https://{raw_link}"
+        raw_entries = [
+            item.strip()
+            for item in (getattr(sys_config, "customer_service_link", "") or "").split(",")
+            if item.strip()
+        ]
+        cs_url = None
+        for entry in raw_entries:
+            cs_url = to_telegram_button_url(entry)
+            if cs_url:
+                break
+
+        if cs_url:
+            cs_kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="💬 点击联系客服", url=cs_url)]]
+            )
+            await message.answer(
+                "👨‍💻 <b>官方客服中心</b>\n\n"
+                "点击下方按钮与我们的客服人员取得联系：",
+                reply_markup=cs_kb,
+                parse_mode="HTML",
+            )
+        elif raw_entries:
+            await message.answer(
+                "👨‍💻 <b>官方客服中心</b>\n\n"
+                f"当前客服联系方式：<code>{escape_html(raw_entries[0])}</code>",
+                parse_mode="HTML",
+            )
         else:
-            cs_link = raw_link or "https://t.me/"
-            
-        cs_kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💬 点击联系客服", url=cs_link)]
-        ])
-        
-        await message.answer(
-            "👨‍💻 <b>官方客服中心</b>\n\n"
-            "点击下方按钮与我们的客服人员取得联系：",
-            reply_markup=cs_kb,
-            parse_mode="HTML"
-        )
+            await message.answer("👨‍💻 当前暂未配置官方客服联系方式，请稍后再试。")
     # =========================================================
     # 模块 C：子机器人 - “👤 个人中心”与充值账户回流
     # =========================================================
 
     # 1. 响应散客点击底部“👤 个人中心”回复菜单
     @router.message(StateFilter('*'), F.text == "👤 个人中心")
-    async def show_personal_center(message: Message, current_tenant, session: AsyncSession):
+    async def show_personal_center(message: Message, current_tenant, session: AsyncSession, is_master_bot: bool = False):
         """展示 C 端散户的个人中心：积分余额与最近 3 笔消费明细"""
-        if not current_tenant:
+        if is_master_bot or not current_tenant:
             return
             
         tg_user = message.from_user
@@ -710,16 +678,15 @@ def get_user_router() -> Router:
         else:
             for order in recent_orders:
                 time_str = order.created_at.strftime("%m-%d %H:%M") if order.created_at else "未知时间"
-                # 状态汉化映射 (严格对齐 EnergyOrder Enum)
                 status_map = {
-                    "SUCCESS": "✅ 成功", 
-                    "PENDING": "⏳ 处理中", 
-                    "FAILED_REFUNDED": "🔄 退款", 
-                    "FAILED_SILENT": "❌ 失败"
+                    "SUCCESS": "✅ 成功",
+                    "PENDING": "⏳ 处理中",
+                    "PROCESSING": "⏳ 派发中",
+                    "MANUAL_REVIEW": "🧾 人工核对中",
+                    "FAILED_REFUNDED": "🔄 退款",
+                    "FAILED_SILENT": "❌ 失败",
                 }
                 status_cn = status_map.get(order.status, order.status)
-                
-                # 读取扣费金额 total_user_deducted，并消除多余的零
                 cost_amt = f"{float(order.total_user_deducted):g}" if order.total_user_deducted else "0"
                 orders_text += f"▪️ <code>{time_str}</code> | 消费 <code>{cost_amt}</code> TRX | {status_cn}\n"
 
@@ -743,22 +710,24 @@ def get_user_router() -> Router:
 
     # 1.5 响应个人中心内联按钮的点击，平滑展示充值面板
     @router.callback_query(F.data == "open_recharge_menu")
-    async def cb_open_recharge_menu(callback: CallbackQuery, current_tenant):
-        if not current_tenant:
-            return  # 仅限子机器人调用，防御安全
+    async def cb_open_recharge_menu(callback: CallbackQuery, current_tenant, is_master_bot: bool = False):
+        if is_master_bot or not current_tenant:
+            return await callback.answer("❌ 仅限子机器人内操作。", show_alert=True)
             
         text = (
             "💰 <b>账户余额充值</b>\n\n"
-            "系统采用先进的【微小尾数识别技术】，无需绑定付款地址，转账秒到账！\n\n"
+            "系统采用先进的【微小尾数识别技术】，无需绑定付款地址，链上确认后自动到账！\n\n"
             "👇 <i>请选择或输入您要充值的 TRX 基础金额：</i>"
         )
-        # 将个人中心卡片直接编辑修改为充值选择键盘，提供沉浸式体验
         await callback.message.edit_text(text, reply_markup=build_topup_keyboard(), parse_mode="HTML")
         await callback.answer()
+
     # 2. 响应点击“✏️ 自定义金额” Inline 按钮
     @router.callback_query(F.data == "topup_custom")
-    async def cb_topup_custom(callback: CallbackQuery, state: FSMContext):
+    async def cb_topup_custom(callback: CallbackQuery, state: FSMContext, current_tenant, is_master_bot: bool = False):
         """响应自定义金额按钮"""
+        if is_master_bot or not current_tenant:
+            return await callback.answer("❌ 仅限子机器人内操作。", show_alert=True)
         await callback.message.edit_text(
             "✏️ <b>请输入您要充值的 TRX 基础金额（整数）：</b>\n\n"
             "💡 <i>建议充值 5 TRX 以上。发送 /cancel 可取消操作。</i>",
@@ -767,40 +736,50 @@ def get_user_router() -> Router:
         await state.set_state(TopUpFSM.waiting_for_amount)
         await callback.answer()
 
-    # 3. 响应快捷金额按钮 (10, 50, 100) 并带入租户数据与异常退回
+    ALLOWED_USER_TOPUP_PRESETS = {10, 50, 100}
+
+    # 3. 响应快捷金额按钮 (10, 50, 100) 并带入租户数据与白名单校验 (修复 F-12)
     @router.callback_query(F.data.startswith("topup_"))
-    async def cb_topup_preset(callback: CallbackQuery, current_tenant, session: AsyncSession):
+    async def cb_topup_preset(callback: CallbackQuery, current_tenant, session: AsyncSession, is_master_bot: bool = False):
         """响应快捷金额按钮 (10, 50, 100)"""
         if callback.data == "topup_custom":
             return
-            
-        base_amount = int(callback.data.split("_")[1])
-        # 给出加载提示
+        if is_master_bot or not current_tenant:
+            return await callback.answer("❌ 仅限子机器人内操作。", show_alert=True)
+
+        parts = callback.data.split("_")
+        if len(parts) != 2 or not parts[1].isdigit():
+            return await callback.answer("❌ 非法金额参数。", show_alert=True)
+        base_amount = int(parts[1])
+        if base_amount not in ALLOWED_USER_TOPUP_PRESETS:
+            return await callback.answer("❌ 非法的快捷充值档位，请重新选择。", show_alert=True)
+
         wait_msg = await callback.message.edit_text("🔄 正在为您分配专属充值通道，请稍候...")
         await callback.answer()
-        
-        # 传入 current_tenant 确保多 Bot 账户资金绝对隔离
         await generate_tail_order(wait_msg, callback.from_user, base_amount, current_tenant, session)
+
     # 4. 处理散客在输入框发送的自定义充值金额 (全量防呆防御版)
     @router.message(TopUpFSM.waiting_for_amount)
-    async def process_custom_topup(message: Message, state: FSMContext, current_tenant, session: AsyncSession):
+    async def process_custom_topup(message: Message, state: FSMContext, current_tenant, session: AsyncSession, is_master_bot: bool = False):
         """处理用户在输入框发送的自定义充值金额"""
-        # 🛡️ 防呆 1：拦截非文本消息（图片、贴纸等），防止 NoneType 报错导致死锁
+        if is_master_bot or not current_tenant:
+            await state.clear()
+            return
         if not message.text:
             return await message.answer("❌ <b>格式错误！</b>\n请输入纯数字文本，或发送 /cancel 退出。", parse_mode="HTML")
             
-        if message.text.strip().lower() == '/cancel':
+        raw_text = message.text.strip()
+        if raw_text.lower() == '/cancel':
             await state.clear()
             return await message.answer("✅ 已取消充值操作。")
             
-        # 🛡️ 防呆 2：拦截超长字符串（防 CPU 解析阻塞与数据库 INT 溢出）
-        if len(message.text.strip()) > 6:
+        if len(raw_text) > 6:
             return await message.answer("❌ <b>金额过大！</b>\n单笔充值最多支持 6 位数。请分批充值或重新输入：", parse_mode="HTML")
             
-        if not message.text.isdigit():
+        if not raw_text.isdigit():
             return await message.answer("❌ 请输入有效的正整数金额！或发送 /cancel 取消：")
             
-        base_amount = int(message.text.strip())
+        base_amount = int(raw_text)
         if base_amount < 5:
             return await message.answer("❌ 充值金额不能低于 5 TRX，请重新输入：")
             
@@ -810,18 +789,14 @@ def get_user_router() -> Router:
 
 
     # =========================================================
-    # 模块 D：C端“🛒 立即租用”余额消费与能量派发模块
-    # =========================================================
-
-    # =========================================================
     # 模块 D：C端“⚡️ 立即租用”余额消费与能量派发模块
     # =========================================================
 
     # 1. 触发界面：响应“⚡️ 立即租用”回复菜单点击 (兼容之前的表情符号)
     @router.message(StateFilter('*'), F.text.in_(["⚡️ 立即租用", "🛒 立即租用"]))
-    async def sub_bot_rent_energy_handler(message: Message, current_tenant, state: FSMContext, session: AsyncSession):
-        if not current_tenant:
-            return  # 仅限子机器人调用，防御安全
+    async def sub_bot_rent_energy_handler(message: Message, current_tenant, state: FSMContext, session: AsyncSession, is_master_bot: bool = False):
+        if is_master_bot or not current_tenant:
+            return  # 仅限子机器人调用，防御跨机器人越权
             
         tg_user = message.from_user
         sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
@@ -832,12 +807,14 @@ def get_user_router() -> Router:
         )
         user_balance = f"{float(getattr(user, 'balance', 0.0) or 0.0):g}" if user else "0"
 
-        # B. 获取用户默认地址
+        # B. 获取用户默认地址 (校验 user_id 归属，修复 F-06)
         default_addr_obj = None
         if user and user.default_receive_address_id:
-            from models import UserReceiveAddress
             default_addr_obj = await session.scalar(
-                select(UserReceiveAddress).where(UserReceiveAddress.id == user.default_receive_address_id)
+                select(UserReceiveAddress).where(
+                    UserReceiveAddress.id == user.default_receive_address_id,
+                    UserReceiveAddress.user_id == user.id,
+                )
             )
         default_address_str = default_addr_obj.address if default_addr_obj else "⚠️ 暂未绑定 (请先前往地址管理添加)"
 
@@ -862,10 +839,6 @@ def get_user_router() -> Router:
             f"<code>{default_address_str}</code>\n\n"
             "💡 <i>提示：购买将直接扣除您的账户余额，并向您的【默认接收地址】派发能量。</i>"
         )
-        
-        # 构建 Inline 键盘 (严格对齐回调标识)
-        from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-        from aiogram.utils.keyboard import InlineKeyboardBuilder
 
         builder = InlineKeyboardBuilder()
         builder.row(
@@ -876,234 +849,133 @@ def get_user_router() -> Router:
 
         await message.answer(rent_text, reply_markup=kb, parse_mode="HTML")
 
-    # 2. 核心业务逻辑：处理租用回调 (带原子锁的安全扣费与 Netts 发货预留)
+    # 2. 核心业务逻辑：处理租用回调 (两阶段短事务 + 隔离 UI 异常 + 原子分润与三态发货)
     @router.callback_query(F.data.in_(["rent_65k", "rent_131k"]))
-    async def cb_process_rent_energy(call: CallbackQuery, current_tenant, session: AsyncSession):
-        if not current_tenant:
-            await call.answer("❌ 操作失败：仅能在子机器人中进行租用。")
+    async def cb_process_rent_energy(call: CallbackQuery, current_tenant, session: AsyncSession, is_master_bot: bool = False):
+        from models import AsyncSessionLocal
+        from services.energy_service import create_balance_energy_order, settle_balance_energy_order
+
+        if is_master_bot or not current_tenant:
+            await call.answer("❌ 操作失败：仅能在子机器人中进行租用。", show_alert=True)
             return
-            
+
         tg_user = call.from_user
-        
-        # 🛡️ UI 层并发锁：接管点击后，立刻销毁内联键盘，防止散客疯狂连点打满数据库连接池
+
+        # 🛡️ UI 层并发锁：接管点击后立刻销毁内联键盘，防止连点重复下单
         try:
             await call.message.edit_reply_markup(reply_markup=None)
             await call.message.edit_text("🔄 <b>正在锁定库存与校验安全环境，请稍候...</b>", parse_mode="HTML")
         except TelegramBadRequest:
-            # 已经被点过并销毁了，直接丢弃并发请求
             return
-        
-        # 1. 校验用户身份
-        user = await session.scalar(
-            select(User).where(User.tenant_id == current_tenant.id, User.tg_user_id == tg_user.id)
+
+        # 立即释放中间件可能持有的空闲数据库连接，避免外部 Netts HTTP 期间占用连接池 (F-18)
+        try:
+            await session.close()
+        except Exception:
+            pass
+
+        # Phase 1 短事务：校验定价 > 0、地址归属、原子扣款并落盘 PROCESSING 订单
+        phase1 = await create_balance_energy_order(
+            AsyncSessionLocal,
+            tenant_id=current_tenant.id,
+            tg_user_id=tg_user.id,
+            energy_kind=call.data,
         )
-        if not user:
-            await call.answer("❌ 校验失败：未找到您的账户记录！", show_alert=True)
-            return
-            
-        # 2. 校验默认地址
-        default_address = None
-        if user.default_receive_address_id:
-            from models import UserReceiveAddress
-            default_address = await session.scalar(
-                select(UserReceiveAddress).where(UserReceiveAddress.id == user.default_receive_address_id)
-            )
-            
-        if not default_address:
-            await call.answer("❌ 操作失败：您尚未绑定默认接收地址。\n\n请先点击菜单栏【📍 地址管理】进行添加！", show_alert=True)
+        if not phase1.get("ok"):
+            err_text = phase1.get("error", "❌ 下单失败，请稍后重试。")
+            try:
+                await call.message.edit_text(err_text, parse_mode="HTML")
+            except Exception:
+                pass
+            try:
+                await call.answer(err_text[:180], show_alert=True)
+            except Exception:
+                pass
             return
 
-        # 3. 动态核算当前最终售价
-        sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
-        
-        if call.data == "rent_65k":
-            admin_cost = Decimal(str(getattr(sys_config, 'netts_cost_65k', 0.0) or 0.0)) + Decimal(str(sys_config.base_cost_65k or 0.0))
-            markup = Decimal(str(current_tenant.markup_65k or 0.0))
-            price = admin_cost + markup
-            order_type = "BALANCE_65K"
-            energy_amount = 65000
+        order_id = phase1["order_id"]
+        target_address = phase1["target_address"]
+        energy_amount = phase1["energy_amount"]
+        price = phase1["price"]
+
+        # 🛡️ 隔离 UI 过渡提示：Telegram 限流或消息编辑异常绝不中断后续真实发货 (F-03)
+        try:
+            await call.message.edit_text("⏳ <b>订单生成完毕，正在向波场主网下发能量，请稍候约 3-10 秒...</b>", parse_mode="HTML")
+        except Exception as ui_err:
+            logging.warning("⚠️ [User] 订单 #%s 过渡文案 edit_text 失败（不影响继续发货）: %s", order_id, ui_err)
+        try:
+            await call.answer()
+        except Exception:
+            pass
+
+        # 外部 Netts 三态请求（零数据库事务占用，附带官方文档 X-Idempotency-Key）
+        dispatch_result = await delegate_energy(
+            target_address=target_address,
+            amount=energy_amount,
+            order_id=order_id,
+        )
+
+        # Phase 2 短事务：原子分润 / MANUAL_REVIEW / 明确失败退款
+        settlement = await settle_balance_energy_order(
+            AsyncSessionLocal,
+            order_id=order_id,
+            dispatch_result=dispatch_result,
+        )
+        outcome = settlement.get("outcome")
+
+        if outcome == "success":
+            final_text = (
+                "✅ <b>能量派发成功！</b>\n\n"
+                f"🎯 <b>接收地址</b>：<code>{target_address}</code>\n"
+                f"⚡ <b>到账额度</b>：{energy_amount} 能量\n"
+                "<i>您的能量已极速到账，快去体验免手续费转账吧！</i>"
+            )
+        elif outcome == "commit_failed_after_delivery":
+            final_text = (
+                "✅ <b>能量已向波场主网派发！</b>\n\n"
+                f"🎯 <b>接收地址</b>：<code>{target_address}</code>\n"
+                f"⚡ <b>到账额度</b>：{energy_amount} 能量\n"
+                f"ℹ️ <i>账单同步稍有延迟（单号 #{order_id}），无需重复下单，系统将自动或人工核对入账。</i>"
+            )
+        elif outcome in ("manual_review", "manual_review_error"):
+            final_text = (
+                "⚠️ <b>订单进入人工确认</b>\n\n"
+                f"🔖 订单号：<code>#{order_id}</code>\n"
+                "原因：上游网络超时或响应不确定。\n\n"
+                "为避免上游已发货但系统误退款，资金暂时冻结在本订单中。请联系平台客服核对，确认失败后再退款。"
+            )
+        elif outcome == "refunded":
+            final_text = (
+                "❌ <b>能量派发失败，已为您全额退款！</b>\n\n"
+                f"💰 <b>退回金额</b>：{float(price):g} TRX 已安全返回您的账户余额。\n\n"
+                "<i>上游能量池可能暂时拥堵或无库存，请稍后重新尝试租用。</i>"
+            )
+        elif outcome == "already_settled":
+            final_text = f"⚠️ <b>订单 #{order_id} 状态已更新，请前往个人中心查看最新结果。</b>"
         else:
-            admin_cost = Decimal(str(getattr(sys_config, 'netts_cost_131k', 0.0) or 0.0)) + Decimal(str(sys_config.base_cost_131k or 0.0))
-            markup = Decimal(str(current_tenant.markup_131k or 0.0))
-            price = admin_cost + markup
-            order_type = "BALANCE_131K"
-            energy_amount = 131000
-
-        # 4. 余额防穿仓预检
-        if user.balance < price:
-            await call.answer(
-                f"❌ 余额不足！\n\n本次需要：{float(price):g} TRX\n当前余额：{float(user.balance):g} TRX\n\n请先点击【💰 充值帐户】充值！",
-                show_alert=True
+            final_text = (
+                f"⚠️ <b>订单 #{order_id} 结算出现异常，请联系客服核实账单，请勿重复下单。</b>"
             )
-            return
 
         try:
-            # 5. 【核心安全机制】：采用原子级 Update 语句进行乐观锁扣费，防止高并发将余额扣成负数
-            from sqlalchemy import update
-            stmt = update(User).where(
-                User.id == user.id, 
-                User.balance >= price
-            ).values(
-                balance=User.balance - price,
-                total_orders=User.total_orders + 1,
-                total_spent_trx=User.total_spent_trx + price
-            )
-            result = await session.execute(stmt)
-            
-            # 如果影响行数为 0，说明在并发期间余额已不足
-            if result.rowcount == 0:
-                await call.answer("❌ 扣费失败：账户余额不足或系统拥堵！", show_alert=True)
-                await session.rollback()
-                return
-                
-            # 6. 生成并记录租用订单
-            from models import EnergyOrder
-            new_order = EnergyOrder(
-                tenant_id=current_tenant.id,
-                user_id=user.id,
-                order_type=order_type,
-                target_address=default_address.address,
-                admin_base_cost=admin_cost,
-                tenant_markup=markup,
-                total_user_deducted=price,
-                status='PROCESSING'  # 状态设为处理中
-            )
-            session.add(new_order)
-            
-            # 统一提交强一致性事务
-            await session.commit()
-            
-            # 7. 刷新 UI 提供前端过渡反馈
-            await call.message.edit_text("⏳ <b>订单生成完毕，正在向波场主网下发能量，请稍候约 3-10 秒...</b>", parse_mode="HTML")
-            await call.answer()
-
-            # ========================================================
-            # ========================================================
-            # 8. Netts 派发接口接入与失败退款防客诉闭环
-            # ========================================================
+            await call.message.edit_text(final_text, parse_mode="HTML")
+        except Exception:
             try:
-                # 真实调用 Netts API 请求能量派发
-                result = await delegate_energy(
-                    target_address=default_address.address, 
-                    amount=energy_amount
-                )
-                
-                if result["success"]:
-                    # 发货成功：更新订单状态为大写成功
-                    new_order.status = 'SUCCESS'
-                    
-                    # ====== 💰 SaaS 租户精准分润逻辑开始 ======
-                    try:
-                        # 租户的真实纯利润，即为函数顶部已计算好的 markup 变量 (Decimal 格式)
-                        # 它已天然剔除 Netts 进货成本与超管固定抽水
-                        tenant_profit = markup
-                        
-                        # 结算入账至租户的利润余额 (profit_balance)
-                        if tenant_profit > Decimal("0"):
-                            # 重新获取租户记录以防止并发覆盖
-                            from models import Tenant
-                            active_tenant = await session.get(Tenant, current_tenant.id)
-                            if active_tenant:
-                                active_tenant.profit_balance = active_tenant.profit_balance + tenant_profit
-                    except Exception as profit_err:
-                        import logging
-                        logging.warning(f"⚠️ [分润失败预警] 订单 {new_order.id} 分润核算异常: {profit_err}")
-                    # ====== 💰 SaaS 租户精准分润逻辑结束 ======
-
-                    # 统一提交订单状态更新与分润资金事务
-                    await session.commit()
-                    
-                    success_msg = (
-                        "✅ <b>能量派发成功！</b>\n\n"
-                        f"🎯 <b>接收地址</b>：<code>{default_address.address}</code>\n"
-                        f"⚡ <b>到账额度</b>：{energy_amount} 能量\n"
-                        "<i>您的能量已极速到账，快去体验免手续费转账吧！</i>"
-                    )
-                    await call.message.edit_text(success_msg, parse_mode="HTML")
-                else:
-                    if result.get("uncertain"):
-                        await session.rollback()
-                        locked_order = await session.scalar(
-                            select(EnergyOrder).where(
-                                EnergyOrder.id == new_order.id,
-                                EnergyOrder.status == 'PROCESSING'
-                            ).with_for_update()
-                        )
-                        if locked_order:
-                            locked_order.status = 'MANUAL_REVIEW'
-                            await session.commit()
-                        await call.message.edit_text(
-                            "⚠️ <b>订单进入人工确认</b>\n\n"
-                            f"原因：{result.get('msg', '上游返回不确定')}\n\n"
-                            "为避免上游已发货但系统误退款，资金暂时冻结在本订单中。请联系平台客服核对，确认失败后再退款。",
-                            parse_mode="HTML"
-                        )
-                        return
-
-                    # 如果上游明确返回失败，抛出异常交由下方的退款中心处理
-                    raise Exception(result["msg"])
-                    
-            except Exception as dispatch_err:
-                # 🚨 触发核心退款回滚机制（此时钱已被扣除，必须安全加回去）
-                await session.rollback()  # 确保清理掉未提交的脏状态
-
-                locked_order = await session.scalar(
-                    select(EnergyOrder).where(
-                        EnergyOrder.id == new_order.id,
-                        EnergyOrder.status == 'PROCESSING'
-                    ).with_for_update()
-                )
-                if not locked_order:
-                    await call.message.edit_text(
-                        "⚠️ <b>订单状态已经被处理，请勿重复操作。</b>",
-                        parse_mode="HTML"
-                    )
-                    return
-
-                locked_order.status = 'FAILED_REFUNDED'
-
-                # 重新拉取用户记录，防止并发导致的覆盖写
-                refund_user = await session.scalar(
-                    select(User).where(User.id == user.id).with_for_update()
-                )
-                if refund_user:
-                    # 完美原路退回资金，并抹除这笔失败的消费统计
-                    refund_user.balance = refund_user.balance + price
-                    refund_user.total_orders = refund_user.total_orders - 1
-                    refund_user.total_spent_trx = refund_user.total_spent_trx - price
-                    
-                # 强一致性提交退款事务
-                await session.commit()
-                
-                fail_msg = (
-                    "❌ <b>能量派发失败，已为您全额退款！</b>\n\n"
-                    f"⚠️ <b>失败原因</b>：{str(dispatch_err)}\n"
-                    f"💰 <b>退回金额</b>：{float(price):g} TRX 已安全返回您的账户余额。\n\n"
-                    "<i>上游能量池可能暂时拥堵或无库存，请稍后重新尝试租用。</i>"
-                )
-                await call.message.edit_text(fail_msg, parse_mode="HTML")
-                
-                # 直接 return，终止执行，避免触发最外层的大回滚报错
-                return
-            # ========================================================
-            
-        except Exception as e:
-            await session.rollback()
-            await call.answer(f"❌ 系统结算异常，交易已安全回滚：{str(e)}", show_alert=True)
+                await call.message.answer(final_text, parse_mode="HTML")
+            except Exception:
+                pass
     # 3. 地址管理：响应底部菜单的 F.text == "📍 地址管理" (严格对齐 models.py 字段)
     @router.message(StateFilter('*'), F.text == "📍 地址管理")
-    async def cmd_address_manage_handler(message: Message, current_tenant, session: AsyncSession):
-        if not current_tenant:
-            return  # 仅限子机器人调用，防御安全
+    async def cmd_address_manage_handler(message: Message, current_tenant, session: AsyncSession, is_master_bot: bool = False):
+        if is_master_bot or not current_tenant:
+            return  # 仅限子机器人调用，防御跨机器人越权
             
         tg_user = message.from_user
         
-        # A. 查询获取该租户下的独立用户实体
         user = await session.scalar(
             select(User).where(User.tenant_id == current_tenant.id, User.tg_user_id == tg_user.id)
         )
         if not user:
-            # 兼容防抖处理：若用户尚未初始化，则先予以自动注册
             user = User(
                 tenant_id=current_tenant.id,
                 tg_user_id=tg_user.id,
@@ -1116,7 +988,6 @@ def get_user_router() -> Router:
             await session.commit()
             await session.refresh(user)
             
-        # B. 查询当前用户绑定的所有地址 (严格使用 models.py 中的 UserReceiveAddress)
         stmt = select(UserReceiveAddress).where(UserReceiveAddress.user_id == user.id).order_by(UserReceiveAddress.id)
         result = await session.execute(stmt)
         addresses = result.scalars().all()
@@ -1135,17 +1006,19 @@ def get_user_router() -> Router:
                 f"💡 已绑定 {len(addresses)}/5 个地址。"
             )
 
-        # 传入整个 addresses 对象列表和当前用户的 default_receive_address_id
         reply_markup = build_address_manage_keyboard(addresses, user.default_receive_address_id)
         await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
-        # =========================================================
+
+    # =========================================================
     # 模块 E：C端“📍 地址管理”增量 FSM 绑定与“🤖 克隆机器人”拉新
     # =========================================================
 
     # 1. 响应点击“➕ 添加新地址”的 Callback 动作
     @router.callback_query(F.data == "add_new_address")
-    async def cb_add_address(callback: CallbackQuery, state: FSMContext):
+    async def cb_add_address(callback: CallbackQuery, state: FSMContext, current_tenant, is_master_bot: bool = False):
         """响应点击添加新地址按钮"""
+        if is_master_bot or not current_tenant:
+            return await callback.answer("❌ 仅限子机器人内操作。", show_alert=True)
         await callback.message.answer(
             "✏️ <b>请输入您的波场 (TRC20) 接收地址：</b>\n\n"
             "💡 <i>提示：地址必须以大写 T 开头，且为 34 位字符。</i>\n"
@@ -1157,8 +1030,13 @@ def get_user_router() -> Router:
 
     # 2. 拦截并处理用户在地址录入状态机下发送的文本消息 (完美对齐 models.py)
     @router.message(UserAddressFSM.waiting_for_address)
-    async def process_new_address(message: Message, state: FSMContext, current_tenant, session: AsyncSession):
+    async def process_new_address(message: Message, state: FSMContext, current_tenant, session: AsyncSession, is_master_bot: bool = False):
         """处理用户发送的新地址"""
+        if is_master_bot or not current_tenant:
+            await state.clear()
+            return
+        if not message.text:
+            return await message.answer("❌ 请输入有效的文本格式波场地址，或发送 /cancel 取消。")
         if message.text.strip().lower() == '/cancel':
             await state.clear()
             await message.answer("✅ 已取消添加操作。")
@@ -1166,7 +1044,6 @@ def get_user_router() -> Router:
 
         address = message.text.strip()
         
-        # 基础格式校验
         if not is_valid_tron_address(address):
             await message.answer(
                 "❌ <b>地址格式不正确！</b>\n波场 TRC20 地址必须以 <b>T</b> 开头且为 34 位字符。\n"
@@ -1177,7 +1054,6 @@ def get_user_router() -> Router:
 
         tg_user = message.from_user
         
-        # A. 查询并防抖该租户下当前散客的用户记录
         user = await session.scalar(
             select(User).where(User.tenant_id == current_tenant.id, User.tg_user_id == tg_user.id)
         )
@@ -1186,7 +1062,6 @@ def get_user_router() -> Router:
             await state.clear()
             return
 
-        # B. 查询该用户现有的地址，检查上限和重复 (基于 models.py.UserReceiveAddress)
         stmt = select(UserReceiveAddress).where(UserReceiveAddress.user_id == user.id)
         result = await session.execute(stmt)
         existing_addresses = result.scalars().all()
@@ -1201,18 +1076,12 @@ def get_user_router() -> Router:
             return
 
         try:
-            # C. 存入数据库：如果是第一条地址，则自动设为默认
             is_default = (len(existing_addresses) == 0)
             new_addr = UserReceiveAddress(user_id=user.id, address=address)
             session.add(new_addr)
-            
-            # 强制刷盘以获取新地址在数据库中的主键自增 ID
             await session.flush()
-            
-            # 更新默认地址绑定指针 (对应 models.py: User.default_receive_address_id)
             if is_default:
                 user.default_receive_address_id = new_addr.id
-                
             await session.commit()
             await state.clear()
             
@@ -1224,14 +1093,10 @@ def get_user_router() -> Router:
             )
         except Exception as e:
             await session.rollback()
-            await message.answer(f"❌ 系统保存失败，请联系客服：{str(e)}")
+            logging.error("❌ [User] 添加接收地址异常: %s", e, exc_info=True)
+            await message.answer("❌ 系统保存失败，请稍后重试或联系客服。")
             await state.clear()
 
-    # =========================================================
-    # 模块 G：克隆机器人 Token 收集交互流
-    # =========================================================
-    
-    # 1. 响应底部物理 Reply 菜单上的“🤖 克隆机器人”按钮
     # =========================================================
     # 模块 G：克隆机器人“购后绑定”授权核销交互流
     # =========================================================
@@ -1242,7 +1107,6 @@ def get_user_router() -> Router:
         """触发克隆流程：前置核查付费授权"""
         tg_user = message.from_user
         
-        # 查询当前用户是否有 PAID 状态的克隆授权订单
         paid_order_stmt = select(SaaSOrder).where(
             SaaSOrder.tg_user_id == tg_user.id,
             SaaSOrder.order_type == "clone",
@@ -1251,14 +1115,13 @@ def get_user_router() -> Router:
         paid_order = (await session.execute(paid_order_stmt)).scalars().first()
 
         if not paid_order:
-            # 🚀 核心体验升级：将报错拦截改为精美的 SaaS 销售落地页
             sales_text = (
                 "⚙️ <b>独立部署 ｜ 极速克隆您的专属波场能量机器人</b>\n\n"
                 "无需技术背景，一键接入全网顶级的全自动核销系统。开通授权后，您将解锁以下权限：\n\n"
                 "• <b>[品牌隔离]</b> 独立 Bot 载体，客户资源 100% 留存本地。\n"
                 "• <b>[绝对定价]</b> 享受核心代理进货价，支持自定义全盘阶梯售价。\n"
                 "• <b>[免级运维]</b> 官方云端高可用集群托管，自动容灾与节点无缝轮换。\n"
-                "• <b>[智能结算]</b> 链上秒级确认并自动派发能量，财务流水清晰可查。\n\n"
+                "• <b>[智能结算]</b> 链上确认后自动派发能量，财务流水清晰可查。\n\n"
                 "👇 <i>点击下方入口获取「独立商铺授权」，即刻启动您的专属底层系统。</i>"
             )
             kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -1266,185 +1129,270 @@ def get_user_router() -> Router:
             ])
             await message.answer(sales_text, reply_markup=kb, parse_mode="HTML")
             return
+        intro_text = (
+            f"🎉 <b>检测到您有一笔已支付的克隆授权订单 (#{paid_order.id} / {paid_order.days}天)！</b>\n\n"
+            "👉 请直接发送您在 @BotFather 申请的 <code>HTTP API Token</code> 以激活专属子机器人：\n"
+            "<i>(发送 /cancel 可退出绑定)</i>"
+        )
         await message.answer(intro_text, parse_mode="HTML")
         await state.set_state(CloneBotFSM.waiting_for_token)
-        
-        # 将订单 ID 与天数存入状态机内存，留给下一步核销用
         await state.update_data(order_id=paid_order.id, days=int(paid_order.days))
 
-    # 2. Token 接收、排重、核销与动态点火
+    @router.callback_query(F.data.startswith("bind_paid_clone:"))
+    async def cb_bind_paid_clone(call: CallbackQuery, state: FSMContext, session: AsyncSession, is_master_bot: bool = False):
+        """数据库驱动的克隆绑定兜底入口（即使 Redis 跨进程注入失败或重启依然可顺利绑定）"""
+        if not is_master_bot:
+            return await call.answer("❌ 请在母平台机器人内完成绑定。", show_alert=True)
+        parts = call.data.split(":")
+        if len(parts) != 2 or not parts[1].isdigit():
+            return await call.answer("❌ 订单参数非法。", show_alert=True)
+        order_id = int(parts[1])
+        paid_order = await session.scalar(
+            select(SaaSOrder).where(
+                SaaSOrder.id == order_id,
+                SaaSOrder.tg_user_id == call.from_user.id,
+                SaaSOrder.order_type == "clone",
+                SaaSOrder.status == "PAID",
+            )
+        )
+        if not paid_order:
+            return await call.answer("⚠️ 该订单不存在或已激活完成，无需重复绑定。", show_alert=True)
+
+        await state.set_state(CloneBotFSM.waiting_for_token)
+        await state.update_data(order_id=paid_order.id, days=int(paid_order.days))
+        await call.message.answer(
+            f"🤖 <b>请发送您的 @BotFather Token 以绑定订单 #{paid_order.id} ({paid_order.days}天)：</b>\n"
+            "<i>(发送 /cancel 可退出绑定)</i>",
+            parse_mode="HTML",
+        )
+        await call.answer()
+
+    # 2. Token 接收、排重、在线校验、核销与动态点火 (修复 F-18、F-22、NEW-04)
     @router.message(CloneBotFSM.waiting_for_token)
     async def process_clone_token(message: Message, state: FSMContext, session: AsyncSession):
-        """处理 Token、核销订单并创建/更新租户，最后拉起子机器人"""
-        if message.text.strip().lower() == '/cancel':
+        """处理 Token、在线校验、原子核销订单并创建/更新租户，最后拉起子机器人"""
+        from bot_manager import bot_manager
+        from config import MASTER_BOT_TOKEN
+        from models import AsyncSessionLocal
+        from utils.crypto import secret_manager
+        from utils.time_utils import utc_now
+        from utils.validators import validate_bot_token
+
+        if not message.text:
+            return await message.answer("❌ 请发送纯文本格式的 BotFather Token，或发送 /cancel 取消。")
+        if message.text.strip().lower() == "/cancel":
             await state.clear()
             await message.answer("✅ 已退出绑定操作。")
             return
 
-        import re
-        token = message.text.strip()
-        
-        # 🛡️ 严格正则校验：数字打头，中间带冒号，后面是大小写字母、数字、下划线或连字符
-        if not re.match(r'^\d+:[A-Za-z0-9_-]+$', token):
-            await message.answer("❌ <b>Token 格式错误！</b>\n请确保是从 @BotFather 复制的完整 API Token，请重新发送：\n(如 123456:ABC-DEF1234ghIkl-zyx57W2v...)", parse_mode="HTML")
+        ok_fmt, err_fmt, token = validate_bot_token(message.text, master_bot_token=MASTER_BOT_TOKEN)
+        if not ok_fmt or not token:
+            await message.answer(err_fmt, parse_mode="HTML")
             return
 
-        # 防重复检查
-        exist_tenant = (await session.execute(select(Tenant).where(Tenant.bot_token == token))).scalars().first()
+        token_hashes = secret_manager.all_token_hashes(token)
+        exist_tenant = (
+            await session.execute(
+                select(Tenant).where(
+                    (Tenant.bot_token_hash.in_(token_hashes)) | (Tenant.bot_token == token)
+                )
+            )
+        ).scalars().first()
         if exist_tenant:
-            await message.answer("❌ <b>绑定失败！</b>\n该机器人 Token 已经被绑定过，请去 @BotFather 重新生成一个全新的机器人 Token。")
+            await message.answer("❌ <b>绑定失败！</b>\n该机器人 Token 已经被绑定过，请去 @BotFather 重新生成一个全新的机器人 Token。", parse_mode="HTML")
             return
 
         state_data = await state.get_data()
         order_id = state_data.get("order_id")
-        days = state_data.get("days", 30)
-        
-        # 防止状态异常丢失的极端情况
         if not order_id:
             await state.clear()
             return await message.answer("❌ 订单凭证已过期或关联丢失，请联系管理员核实。")
-            
-        await state.clear()
+
         tg_user = message.from_user
-        
-        # ... 后续的 try 逻辑保持不变（执行核销状态与 bot_manager.mount_bot 拉起子机器人） ...
 
-        # 开启事务：核销订单 -> Upsert租户 -> 动态挂载
+        # 释放中间件数据库连接后再进行外部 Telegram get_me 校验，避免慢 I/O 占用连接池且防坏 Token 消耗订单
         try:
-            # a. 锁定并核销订单状态为 ACTIVATED (已激活使用)
-            order_stmt = select(SaaSOrder).where(SaaSOrder.id == order_id)
-            order = (await session.execute(order_stmt)).scalar_one()
-            order.status = "ACTIVATED" 
-            
-            # b. 【核心防爆机制】：检测用户是否已有租户记录 (防止 owner_tg_id 唯一键冲突)
-            tenant_stmt = select(Tenant).where(Tenant.owner_tg_id == tg_user.id)
-            tenant = (await session.execute(tenant_stmt)).scalar_one_or_none()
-            
-            now = datetime.utcnow()
-            if tenant:
-                # 续费或重置：如果用户已有记录，更新 Token 和到期时间
-                tenant.bot_token = token
-                tenant.is_active = True
-                if tenant.expire_time < now:
-                    tenant.expire_time = now + timedelta(days=days)
-                else:
-                    tenant.expire_time = tenant.expire_time + timedelta(days=days)
-            else:
-                # 全新开通：创建新租户
-                expire_time = now + timedelta(days=days)
-                tenant = Tenant(
-                    owner_tg_id=tg_user.id,
-                    bot_token=token,
-                    expire_time=expire_time,
-                    deposit_balance=Decimal("0.00"),
-                    profit_balance=Decimal("0.00"),
-                    is_active=True
-                )
-                session.add(tenant)
-                
-            await session.commit()
-            await session.refresh(tenant)
+            await session.close()
+        except Exception:
+            pass
 
-            # c. 🔥 核心：调用 bot_manager 动态拉起新机器人
-            from bot_manager import bot_manager
+        ok_online, _username, err_online = await bot_manager.validate_bot_token_online(token)
+        if not ok_online:
+            return await message.answer(err_online)
+
+        stored_token = secret_manager.encrypt_secret(token)
+        token_hash = secret_manager.compute_token_hash(token)
+
+        try:
+            async with AsyncSessionLocal() as write_session:
+                dup_tenant = (
+                    await write_session.execute(
+                        select(Tenant).where(
+                            (Tenant.bot_token_hash.in_(token_hashes)) | (Tenant.bot_token == token)
+                        )
+                    )
+                ).scalars().first()
+                if dup_tenant:
+                    return await message.answer("❌ 该机器人 Token 刚刚已被绑定，请更换全新的 Token。")
+
+                order_stmt = (
+                    select(SaaSOrder)
+                    .where(
+                        SaaSOrder.id == order_id,
+                        SaaSOrder.tg_user_id == tg_user.id,
+                        SaaSOrder.order_type == "clone",
+                        SaaSOrder.status == "PAID",
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                order = (await write_session.execute(order_stmt)).scalar_one_or_none()
+                if not order:
+                    await write_session.rollback()
+                    await state.clear()
+                    return await message.answer("❌ 该授权订单不存在、未完成支付或已被核销激活，无法重复绑定。")
+
+                order.status = "ACTIVATED"
+                days = int(str(order.days))
+
+                tenant_stmt = select(Tenant).where(Tenant.owner_tg_id == tg_user.id).with_for_update()
+                tenant = (await write_session.execute(tenant_stmt)).scalar_one_or_none()
+
+                now = utc_now()
+                had_existing_tenant = tenant is not None
+                if tenant:
+                    tenant.bot_token = stored_token
+                    tenant.bot_token_hash = token_hash
+                    tenant.is_active = True
+                    if tenant.expire_time < now:
+                        tenant.expire_time = now + timedelta(days=days)
+                    else:
+                        tenant.expire_time = tenant.expire_time + timedelta(days=days)
+                else:
+                    expire_time = now + timedelta(days=days)
+                    tenant = Tenant(
+                        owner_tg_id=tg_user.id,
+                        bot_token=stored_token,
+                        bot_token_hash=token_hash,
+                        expire_time=expire_time,
+                        deposit_balance=Decimal("0.00"),
+                        profit_balance=Decimal("0.00"),
+                        is_active=True,
+                    )
+                    write_session.add(tenant)
+
+                await write_session.commit()
+                await write_session.refresh(tenant)
+                tenant_id = tenant.id
+                tenant_expire = tenant.expire_time
+
+            await state.clear()
+
             try:
-                # 使用项目中真实的 mount_bot 进行平滑挂载
-                is_success = await bot_manager.mount_bot(tenant.id, token)
+                if had_existing_tenant:
+                    await bot_manager.unmount_bot(tenant_id)
+                is_success = await bot_manager.mount_bot(tenant_id, token)
                 if is_success:
                     await message.answer(
                         f"🎉 <b>点火成功！您的专属机器人已上线！</b>\n\n"
-                        f"🆔 租户 ID：#{tenant.id}\n"
-                        f"⏳ 到期时间：<code>{tenant.expire_time.strftime('%Y-%m-%d %H:%M')}</code>\n\n"
+                        f"🆔 租户 ID：#{tenant_id}\n"
+                        f"⏳ 到期时间：<code>{tenant_expire.strftime('%Y-%m-%d %H:%M')}</code>\n\n"
                         f"🚀 请前往您的新机器人发送 /start，即可进入您的专属超管后台配置利润率与收款地址！",
-                        parse_mode="HTML"
+                        parse_mode="HTML",
                     )
                 else:
-                    await message.answer("⚠️ <b>数据库记录已生成，但机器人进程拉起失败！</b>\n您的 Token 可能已被其他系统占用或失效，请前往【⚙️ 机器设置】尝试更换。")
+                    await message.answer("⚠️ <b>数据库记录已生成，但机器人进程拉起失败！</b>\n您的 Token 可能已被其他系统占用或失效，请前往【⚙️ 机器设置】尝试更换。", parse_mode="HTML")
             except Exception as bot_err:
-                await message.answer(f"⚠️ 机器人拉起异常，请联系总管检查网络：{bot_err}")
+                logging.error("⚠️ [User] 克隆机器人挂载异常: %s", bot_err, exc_info=True)
+                await message.answer("⚠️ 机器人拉起异常，请联系总管检查网络或前往【⚙️ 机器设置】重试。")
 
         except Exception as e:
-            await session.rollback()
-            import traceback
-            traceback.print_exc()
-            await message.answer(f"❌ 系统异常，核销失败：{str(e)}")
+            logging.error("❌ [User] 克隆订单核销失败: %s", e, exc_info=True)
+            await message.answer("❌ 系统异常，核销失败，请稍后重试或联系客服。")
 
-    # 1. 响应散客点击“设为默认”动作 (严格对齐 models.py.UserReceiveAddress)
+    # 1. 响应散客点击“设为默认”动作 (严格校验地址归属，彻底修复 F-06 IDOR)
     @router.callback_query(F.data.startswith("set_default_addr_"))
-    async def cb_set_default_address(callback: CallbackQuery, current_tenant, session: AsyncSession):
+    async def cb_set_default_address(callback: CallbackQuery, current_tenant, session: AsyncSession, is_master_bot: bool = False):
         """处理点击设置默认地址"""
-        if not current_tenant:
-            await callback.answer("❌ 操作失败：无效的租户环境")
+        if is_master_bot or not current_tenant:
+            await callback.answer("❌ 操作失败：无效的租户环境", show_alert=True)
             return
-            
-        addr_id = int(callback.data.split("_")[-1])
+
+        raw_id = callback.data.split("_")[-1]
+        if not raw_id.isdigit():
+            await callback.answer("❌ 参数错误", show_alert=True)
+            return
+        addr_id = int(raw_id)
         tg_user = callback.from_user
-        
-        # 精准获取该租户下的 User 实体
+
         stmt = select(User).where(User.tenant_id == current_tenant.id, User.tg_user_id == tg_user.id)
         user = (await session.execute(stmt)).scalar_one_or_none()
-        
         if not user:
             await callback.answer("❌ 用户不存在", show_alert=True)
             return
 
-        # 更新用户的 default_receive_address_id 指针
-        user.default_receive_address_id = addr_id
+        # 🛡️ 修复 F-06：严格校验目标地址归属于当前租户下的当前用户，防止跨用户/跨租户 IDOR
+        owned_addr = await session.scalar(
+            select(UserReceiveAddress).where(
+                UserReceiveAddress.id == addr_id,
+                UserReceiveAddress.user_id == user.id,
+            )
+        )
+        if not owned_addr:
+            await callback.answer("❌ 无权操作该地址或地址不存在！", show_alert=True)
+            return
+
+        user.default_receive_address_id = owned_addr.id
         await session.commit()
-        
-        # 重新拉取该散客名下绑定的所有地址数据
+
         addr_stmt = select(UserReceiveAddress).where(UserReceiveAddress.user_id == user.id).order_by(UserReceiveAddress.id)
         addresses = (await session.execute(addr_stmt)).scalars().all()
-        
-        # 重新生成悬浮键盘并刷新 UI
-        kb = build_address_manage_keyboard(addresses, user.default_receive_address_id)
-        await callback.message.edit_reply_markup(reply_markup=kb)
-        
-        await callback.answer("✅ 已成功切换默认接收地址！")
 
+        kb = build_address_manage_keyboard(addresses, user.default_receive_address_id)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=kb)
+        except TelegramBadRequest:
+            pass
+
+        await callback.answer("✅ 已成功切换默认接收地址！")
 
     # 2. 响应散客点击“🗑️ 删除地址”动作 (严格对齐 models.py.UserReceiveAddress)
     @router.callback_query(F.data.startswith("del_addr_"))
-    async def cb_delete_address(callback: CallbackQuery, current_tenant, session: AsyncSession):
+    async def cb_delete_address(callback: CallbackQuery, current_tenant, session: AsyncSession, is_master_bot: bool = False):
         """处理点击删除地址"""
-        if not current_tenant:
-            await callback.answer("❌ 操作失败：无效的租户环境")
+        if is_master_bot or not current_tenant:
+            await callback.answer("❌ 操作失败：无效的租户环境", show_alert=True)
             return
-            
-        addr_id = int(callback.data.split("_")[-1])
+
+        raw_id = callback.data.split("_")[-1]
+        if not raw_id.isdigit():
+            await callback.answer("❌ 参数错误", show_alert=True)
+            return
+        addr_id = int(raw_id)
         tg_user = callback.from_user
-        
-        # 精准获取该租户下的 User 实体
+
         user_stmt = select(User).where(User.tenant_id == current_tenant.id, User.tg_user_id == tg_user.id)
         user = (await session.execute(user_stmt)).scalar_one_or_none()
-        
         if not user:
             await callback.answer("❌ 用户不存在", show_alert=True)
             return
-            
-        # 安全验证：检查此地址是否确实归属于该散客，防越权删除
+
         addr_stmt = select(UserReceiveAddress).where(UserReceiveAddress.id == addr_id, UserReceiveAddress.user_id == user.id)
         addr_to_delete = (await session.execute(addr_stmt)).scalar_one_or_none()
-        
         if not addr_to_delete:
             await callback.answer("❌ 地址不存在或已被删除", show_alert=True)
             return
-            
-        # 联动清空：若删除的正是用户当前默认的接收地址，先清空指针
+
         if user.default_receive_address_id == addr_id:
             user.default_receive_address_id = None
 
-        # 提交删除并更新事务
         await session.delete(addr_to_delete)
         await session.commit()
-        
-        # 重新获取剩余绑定的所有接收地址数据
+
         remain_stmt = select(UserReceiveAddress).where(UserReceiveAddress.user_id == user.id).order_by(UserReceiveAddress.id)
         addresses = (await session.execute(remain_stmt)).scalars().all()
-        
-        # 判定刷新 UI 呈现
+
         if not addresses:
-            # 地址已全部被删除，重置提示文案与空键盘
             text = (
                 "📍 <b>地址管理中心</b>\n\n"
                 "您当前尚未绑定任何能量接收地址。\n"
@@ -1454,137 +1402,66 @@ def get_user_router() -> Router:
             kb = build_address_manage_keyboard([], None)
             await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
         else:
-            # 如果删除了默认地址但仍有剩余地址，则自动分配首个地址为新的默认
             if user.default_receive_address_id is None:
                 user.default_receive_address_id = addresses[0].id
                 await session.commit()
-                
-            # 重新渲染并无缝刷新内联键盘
             kb = build_address_manage_keyboard(addresses, user.default_receive_address_id)
             await callback.message.edit_reply_markup(reply_markup=kb)
             
         await callback.answer("🗑️ 地址已成功删除！")
         # 5. 智能尾数生成算法：支持高并发下 2位 到 3位 精度无缝切换 (严格对齐 models.py.MicroDepositOrder)
     async def generate_tail_order(message: Message, tg_user, base_amount: int, current_tenant, session: AsyncSession):
-        """核心机制：生成带微小尾数的充值订单"""
-        lock_name = f"micro_deposit_tail:{base_amount}"
-        lock_acquired = await acquire_mysql_lock(session, lock_name)
-        if not lock_acquired:
-            await message.edit_text("❌ 当前充值通道繁忙，请稍后重试。")
-            return
+        """核心机制：通过独立物理连接锁分配 C 端微小尾数充值订单 (修复 F-13、F-15)"""
+        from models import AsyncSessionLocal
+        from services.order_allocator import allocate_micro_deposit_order
 
-        try:
-            # 1. 检查系统配置
-            config_stmt = select(SystemConfig).where(SystemConfig.id == 1)
-            system_config = (await session.execute(config_stmt)).scalar_one_or_none()
-            if not system_config or not system_config.master_receive_address:
-                await message.edit_text("❌ 系统暂未配置全局收款地址，请联系管理员。")
-                return
-            master_address = system_config.master_receive_address
-
-            now_time = datetime.utcnow()
-            expire_time = now_time + timedelta(minutes=10)
-            fractional_val = None
-            expected_amount = None
-            is_three_digits = False
-
-            # 2. 尝试生成 2 位小数尾数 (最高并发 99)
-            for _ in range(40):
-                tail_int = random.randint(1, 99)
-                test_fractional = Decimal(f"0.{tail_int:02d}")
-                test_expected = Decimal(str(base_amount)) + test_fractional
-                stmt = select(MicroDepositOrder).where(
-                    MicroDepositOrder.expected_amount == test_expected,
-                    MicroDepositOrder.status == "PENDING",
-                    MicroDepositOrder.expired_at > now_time
-                )
-                existing = (await session.execute(stmt)).scalar_one_or_none()
-                if not existing:
-                    fractional_val = test_fractional
-                    expected_amount = test_expected
-                    break
-
-            # 3. 降级：尝试生成 3 位小数尾数 (最高并发 900)
-            if not fractional_val:
-                is_three_digits = True
-                for _ in range(50):
-                    tail_int = random.randint(1, 999)
-                    if tail_int % 10 == 0:  # 排除末尾是0的，防止和2位小数混淆
-                        continue
-                    test_fractional = Decimal(f"0.{tail_int:03d}")
-                    test_expected = Decimal(str(base_amount)) + test_fractional
-                    stmt = select(MicroDepositOrder).where(
-                        MicroDepositOrder.expected_amount == test_expected,
-                        MicroDepositOrder.status == "PENDING",
-                        MicroDepositOrder.expired_at > now_time
-                    )
-                    existing = (await session.execute(stmt)).scalar_one_or_none()
-                    if not existing:
-                        fractional_val = test_fractional
-                        expected_amount = test_expected
-                        break
-
-            if not fractional_val:
-                await message.edit_text("❌ 当前充值通道极其繁忙，请稍后或更换金额重试。")
-                return
-
-            # 4. 精准锁定并建立散客档案
-            user_record = await session.scalar(
-                select(User).where(User.tenant_id == current_tenant.id, User.tg_user_id == tg_user.id)
-            )
-            if not user_record:
-                # 极端情况兜底：防空指针，强制建档
-                user_record = User(
-                    tenant_id=current_tenant.id,
-                    tg_user_id=tg_user.id,
-                    tg_first_name=tg_user.first_name[:120] if tg_user.first_name else "Unknown",
-                    balance=Decimal('0.00'),
-                    total_orders=0,
-                    total_spent_trx=Decimal('0.00')
-                )
-                session.add(user_record)
-                await session.flush()  # 强行刷盘，提前拿到自增主键
-            
-            real_user_id = user_record.id
-
-            # 5. 组装并落库带有真实散户 ID 的充值订单
-            new_order = MicroDepositOrder(
+        user_record = await session.scalar(
+            select(User).where(User.tenant_id == current_tenant.id, User.tg_user_id == tg_user.id)
+        )
+        if not user_record:
+            user_record = User(
                 tenant_id=current_tenant.id,
-                user_id=real_user_id,     # 👈 绝对不为空！精准绑定
-                base_amount=Decimal(str(base_amount)),
-                fractional_amount=fractional_val,
-                expected_amount=expected_amount,
-                status="PENDING",
-                expired_at=expire_time
+                tg_user_id=tg_user.id,
+                tg_first_name=tg_user.first_name[:120] if tg_user.first_name else "Unknown",
+                balance=Decimal("0.00"),
+                total_orders=0,
+                total_spent_trx=Decimal("0.00"),
             )
-            session.add(new_order)
-            await release_mysql_lock(session, lock_name)
+            session.add(user_record)
             await session.commit()
-            
-            # 6. 渲染标准收银台卡片
-            amount_display = f"{expected_amount:.2f}" if not is_three_digits else f"{expected_amount:.3f}"
-            invoice_text = (
-                "✅ <b>专属充值订单已生成！</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "🚨 <b>⚠️ 核心安全警告（非常重要）：</b>\n"
-                "系统采用智能尾数识别记账，请务必<b>【一分不差】</b>地转账下方带有小数点的精确金额！\n"
-                "多付、少付、抹零、或者自行凑整均会导致资金丢失且无法自动到账！\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "💰 <b>需转账精确金额：</b>\n"
-                f"<code>{amount_display}</code> TRX 👈 <i>(点击数字自动复制)</i>\n\n"
-                "📥 <b>充值收款地址：</b>\n"
-                f"<code>{master_address}</code> 👈 <i>(点击地址自动复制)</i>\n\n"
-                "⏱ <i>本订单有效期仅 <b>10 分钟</b>，请抓紧时间支付。转账后 1-3 分钟内智能合约自动为您核销并增加余额。</i>"
-            )
-            await message.edit_text(invoice_text, parse_mode="HTML")
+            await session.refresh(user_record)
 
-        except Exception as e:
-            # 🛡️ 终极全局异常兜底：无论哪一步报错，全额回滚，并且不吞没报错信息
-            await release_mysql_lock(session, lock_name)
-            await session.rollback()
-            import traceback
-            traceback.print_exc()  # 打印报错到后台终端，方便查 Bug
-            await message.edit_text("❌ 充值订单生成失败，请联系客服。")
+        alloc = await allocate_micro_deposit_order(
+            AsyncSessionLocal,
+            tenant_id=current_tenant.id,
+            user_id=user_record.id,
+            order_scope="USER_BALANCE",
+            base_amount=base_amount,
+        )
+        if not alloc.get("ok"):
+            await message.edit_text(alloc.get("error", "❌ 充值订单生成失败，请联系客服。"))
             return
-            
+
+        expected_amount = alloc["expected_amount"]
+        is_three_digits = alloc["is_three_digits"]
+        master_address = alloc["master_address"]
+        amount_display = f"{expected_amount:.2f}" if not is_three_digits else f"{expected_amount:.3f}"
+        reuse_tip = "\nℹ️ <i>已为您复用当前有效待支付订单。</i>" if alloc.get("reused") else ""
+
+        invoice_text = (
+            "✅ <b>专属充值订单已生成！</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "🚨 <b>⚠️ 核心安全警告（非常重要）：</b>\n"
+            "系统采用智能尾数识别记账，请务必<b>【一分不差】</b>地转账下方带有小数点的精确金额！\n"
+            "多付、少付、抹零、或者自行凑整均会导致资金丢失且无法自动到账！\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "💰 <b>需转账精确金额：</b>\n"
+            f"<code>{amount_display}</code> TRX 👈 <i>(点击数字自动复制)</i>\n\n"
+            "📥 <b>充值收款地址：</b>\n"
+            f"<code>{master_address}</code> 👈 <i>(点击地址自动复制)</i>\n\n"
+            "⏱ <i>本订单有效期仅 <b>10 分钟</b>，请抓紧时间支付。链上确认后约 1 分钟自动为您核销并增加余额。</i>"
+            f"{reuse_tip}"
+        )
+        await message.edit_text(invoice_text, parse_mode="HTML")
+
     return router
