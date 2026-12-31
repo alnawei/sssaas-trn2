@@ -95,6 +95,7 @@ class Tenant(Base):
     markup_65k = Column(Numeric(18, 6), default=0)
     markup_131k = Column(Numeric(18, 6), default=0)
     has_special_energy_right = Column(Boolean, default=False)
+    special_expire_time = Column(DateTime, nullable=True)
     show_special_energy = Column(Boolean, default=True)
     special_energy_address = Column(String(34, collation='utf8mb4_bin'), unique=True, nullable=True)
     markup_special = Column(Numeric(18, 6), default=0)

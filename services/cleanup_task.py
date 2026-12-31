@@ -1,19 +1,33 @@
 import asyncio
 import logging
-from decimal import Decimal
+from collections import defaultdict
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Optional
-from sqlalchemy import case, delete, func, select
+
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from models import EnergyOrder, FinancialDailySummary, MicroDepositOrder, ProcessedTx, SaaSOrder, Tenant, WithdrawOrder
+
+from models import (
+    EnergyOrder,
+    FinancialDailySummary,
+    MicroDepositOrder,
+    ProcessedTx,
+    SaaSOrder,
+    WithdrawOrder,
+)
+from utils.time_utils import utc_now
 
 PENDING_ORDER_VALID_MINUTES = 10
+EXPIRED_ORDER_RETENTION_DAYS = 10
 PROCESSED_TX_RETENTION_DAYS = 10
 FINANCIAL_DETAIL_RETENTION_DAYS = 10
-FINANCIAL_SUMMARY_RETENTION_DAYS = 31
+FINANCIAL_SUMMARY_RETENTION_DAYS = 365
 SPECIAL_ORDER_TIMEOUT_SECONDS = 60
 CLEANUP_INTERVAL_SECONDS = 60
 ORDER_BATCH_SIZE = 500
+ROLLUP_BATCH_SIZE = 200
 PROCESSED_TX_BATCH_SIZE = 1000
 
 
@@ -21,144 +35,134 @@ def _to_decimal(value) -> Decimal:
     return Decimal(str(value or 0))
 
 
-def _day_bounds(summary_date: date) -> tuple[datetime, datetime]:
-    start_time = datetime.combine(summary_date, datetime.min.time())
-    return start_time, start_time + timedelta(days=1)
+def _zero_bucket() -> dict:
+    return {
+        "deposit_success_count": 0,
+        "deposit_trx": Decimal("0"),
+        "energy_success_count": 0,
+        "energy_refund_count": 0,
+        "energy_failed_count": 0,
+        "energy_user_paid_trx": Decimal("0"),
+        "energy_refund_trx": Decimal("0"),
+        "admin_cost_trx": Decimal("0"),
+        "tenant_profit_trx": Decimal("0"),
+        "withdraw_paid_count": 0,
+        "withdraw_paid_trx": Decimal("0"),
+        "withdraw_rejected_count": 0,
+        "withdraw_rejected_trx": Decimal("0"),
+        "saas_paid_count": 0,
+        "saas_paid_usdt": Decimal("0"),
+    }
 
 
-async def _get_or_create_summary(session: AsyncSession, summary_date: date, tenant_id: int) -> FinancialDailySummary:
-    summary = await session.scalar(
-        select(FinancialDailySummary).where(
-            FinancialDailySummary.summary_date == summary_date,
-            FinancialDailySummary.tenant_id == tenant_id,
-        ).with_for_update()
-    )
-    if summary:
-        return summary
+async def _upsert_summary_deltas(session: AsyncSession, deltas: dict[tuple[date, int], dict]) -> tuple[int, set[date]]:
+    """
+    在当前事务内按确定排序 (summary_date, tenant_id) 执行原子累加 Upsert。
+    依赖 UNIQUE KEY uq_financial_daily_summary_date_tenant (summary_date, tenant_id)，
+    保证与明细行 DELETE 在同一事务提交/回滚，实现真正的 Exactly-Once 财务汇总（修复 F-17）。
+    """
+    touched_rows = 0
+    touched_days: set[date] = set()
+    now = utc_now()
 
-    summary = FinancialDailySummary(summary_date=summary_date, tenant_id=tenant_id)
-    session.add(summary)
-    await session.flush()
-    return summary
-
-
-async def rollup_financial_details_for_day(session: AsyncSession, summary_date: date) -> int:
-    existing_summary_count = await session.scalar(
-        select(func.count(FinancialDailySummary.id)).where(FinancialDailySummary.summary_date == summary_date)
-    )
-    if existing_summary_count:
-        return 0
-
-    start_time, end_time = _day_bounds(summary_date)
-    touched = 0
-
-    deposit_rows = (
-        await session.execute(
-            select(
-                MicroDepositOrder.tenant_id,
-                func.count(MicroDepositOrder.id),
-                func.coalesce(func.sum(MicroDepositOrder.expected_amount), 0),
-            )
-            .where(
-                MicroDepositOrder.status == "SUCCESS",
-                MicroDepositOrder.created_at >= start_time,
-                MicroDepositOrder.created_at < end_time,
-            )
-            .group_by(MicroDepositOrder.tenant_id)
+    for (summary_date, tenant_id) in sorted(deltas.keys()):
+        d = deltas[(summary_date, tenant_id)]
+        insert_stmt = mysql_insert(FinancialDailySummary).values(
+            summary_date=summary_date,
+            tenant_id=int(tenant_id),
+            deposit_success_count=int(d["deposit_success_count"]),
+            deposit_trx=d["deposit_trx"],
+            energy_success_count=int(d["energy_success_count"]),
+            energy_refund_count=int(d["energy_refund_count"]),
+            energy_failed_count=int(d["energy_failed_count"]),
+            energy_user_paid_trx=d["energy_user_paid_trx"],
+            energy_refund_trx=d["energy_refund_trx"],
+            admin_cost_trx=d["admin_cost_trx"],
+            tenant_profit_trx=d["tenant_profit_trx"],
+            withdraw_paid_count=int(d["withdraw_paid_count"]),
+            withdraw_paid_trx=d["withdraw_paid_trx"],
+            withdraw_rejected_count=int(d["withdraw_rejected_count"]),
+            withdraw_rejected_trx=d["withdraw_rejected_trx"],
+            saas_paid_count=int(d["saas_paid_count"]),
+            saas_paid_usdt=d["saas_paid_usdt"],
+            created_at=now,
+            updated_at=now,
         )
-    ).all()
-    for tenant_id, count, total in deposit_rows:
-        summary = await _get_or_create_summary(session, summary_date, int(tenant_id or 0))
-        summary.deposit_success_count = int(count or 0)
-        summary.deposit_trx = _to_decimal(total)
-        touched += 1
-
-    energy_rows = (
-        await session.execute(
-            select(
-                EnergyOrder.tenant_id,
-                func.sum(case((EnergyOrder.status == "SUCCESS", 1), else_=0)),
-                func.sum(case((EnergyOrder.status == "FAILED_REFUNDED", 1), else_=0)),
-                func.sum(case((EnergyOrder.status == "FAILED_SILENT", 1), else_=0)),
-                func.coalesce(func.sum(case((EnergyOrder.status == "SUCCESS", EnergyOrder.total_user_deducted), else_=0)), 0),
-                func.coalesce(func.sum(case((EnergyOrder.status == "FAILED_REFUNDED", EnergyOrder.total_user_deducted), else_=0)), 0),
-                func.coalesce(func.sum(case((EnergyOrder.status == "SUCCESS", EnergyOrder.admin_base_cost), else_=0)), 0),
-                func.coalesce(func.sum(case((EnergyOrder.status == "SUCCESS", EnergyOrder.tenant_markup), else_=0)), 0),
-            )
-            .where(
-                EnergyOrder.status.in_(["SUCCESS", "FAILED_REFUNDED", "FAILED_SILENT"]),
-                EnergyOrder.created_at >= start_time,
-                EnergyOrder.created_at < end_time,
-            )
-            .group_by(EnergyOrder.tenant_id)
+        upsert_stmt = insert_stmt.on_duplicate_key_update(
+            deposit_success_count=FinancialDailySummary.deposit_success_count + insert_stmt.inserted.deposit_success_count,
+            deposit_trx=FinancialDailySummary.deposit_trx + insert_stmt.inserted.deposit_trx,
+            energy_success_count=FinancialDailySummary.energy_success_count + insert_stmt.inserted.energy_success_count,
+            energy_refund_count=FinancialDailySummary.energy_refund_count + insert_stmt.inserted.energy_refund_count,
+            energy_failed_count=FinancialDailySummary.energy_failed_count + insert_stmt.inserted.energy_failed_count,
+            energy_user_paid_trx=FinancialDailySummary.energy_user_paid_trx + insert_stmt.inserted.energy_user_paid_trx,
+            energy_refund_trx=FinancialDailySummary.energy_refund_trx + insert_stmt.inserted.energy_refund_trx,
+            admin_cost_trx=FinancialDailySummary.admin_cost_trx + insert_stmt.inserted.admin_cost_trx,
+            tenant_profit_trx=FinancialDailySummary.tenant_profit_trx + insert_stmt.inserted.tenant_profit_trx,
+            withdraw_paid_count=FinancialDailySummary.withdraw_paid_count + insert_stmt.inserted.withdraw_paid_count,
+            withdraw_paid_trx=FinancialDailySummary.withdraw_paid_trx + insert_stmt.inserted.withdraw_paid_trx,
+            withdraw_rejected_count=FinancialDailySummary.withdraw_rejected_count + insert_stmt.inserted.withdraw_rejected_count,
+            withdraw_rejected_trx=FinancialDailySummary.withdraw_rejected_trx + insert_stmt.inserted.withdraw_rejected_trx,
+            saas_paid_count=FinancialDailySummary.saas_paid_count + insert_stmt.inserted.saas_paid_count,
+            saas_paid_usdt=FinancialDailySummary.saas_paid_usdt + insert_stmt.inserted.saas_paid_usdt,
+            updated_at=now,
         )
-    ).all()
-    for row in energy_rows:
-        tenant_id, success_count, refund_count, failed_count, paid_trx, refund_trx, admin_cost, tenant_profit = row
-        summary = await _get_or_create_summary(session, summary_date, int(tenant_id or 0))
-        summary.energy_success_count = int(success_count or 0)
-        summary.energy_refund_count = int(refund_count or 0)
-        summary.energy_failed_count = int(failed_count or 0)
-        summary.energy_user_paid_trx = _to_decimal(paid_trx)
-        summary.energy_refund_trx = _to_decimal(refund_trx)
-        summary.admin_cost_trx = _to_decimal(admin_cost)
-        summary.tenant_profit_trx = _to_decimal(tenant_profit)
-        touched += 1
+        await session.execute(upsert_stmt)
+        touched_rows += 1
+        touched_days.add(summary_date)
 
-    withdraw_rows = (
+    return touched_rows, touched_days
+
+
+async def _rollup_and_delete_batch(
+    session: AsyncSession,
+    *,
+    model,
+    where_clauses: list,
+    accumulate_fn,
+) -> tuple[int, int, set[date]]:
+    """
+    单事务 Exactly-Once 批处理：
+    1. SELECT ... FOR UPDATE 锁定最多 ROLLUP_BATCH_SIZE 行终态历史明细；
+    2. 按 (summary_date, tenant_id) 计算增量并执行原子累加 Upsert；
+    3. 同一事务内 DELETE WHERE id IN (:locked_ids)；
+    4. COMMIT —— 崩溃或异常必然整体回滚，绝不重复入账、绝不永久丢账！
+    """
+    rows = (
         await session.execute(
-            select(
-                WithdrawOrder.tenant_id,
-                func.sum(case((WithdrawOrder.status == "PAID", 1), else_=0)),
-                func.coalesce(func.sum(case((WithdrawOrder.status == "PAID", WithdrawOrder.amount), else_=0)), 0),
-                func.sum(case((WithdrawOrder.status == "REJECTED", 1), else_=0)),
-                func.coalesce(func.sum(case((WithdrawOrder.status == "REJECTED", WithdrawOrder.amount), else_=0)), 0),
-            )
-            .where(
-                WithdrawOrder.status.in_(["PAID", "REJECTED"]),
-                WithdrawOrder.created_at >= start_time,
-                WithdrawOrder.created_at < end_time,
-            )
-            .group_by(WithdrawOrder.tenant_id)
+            select(model)
+            .where(*where_clauses)
+            .order_by(model.id.asc())
+            .limit(ROLLUP_BATCH_SIZE)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
-    ).all()
-    for tenant_id, paid_count, paid_trx, rejected_count, rejected_trx in withdraw_rows:
-        summary = await _get_or_create_summary(session, summary_date, int(tenant_id or 0))
-        summary.withdraw_paid_count = int(paid_count or 0)
-        summary.withdraw_paid_trx = _to_decimal(paid_trx)
-        summary.withdraw_rejected_count = int(rejected_count or 0)
-        summary.withdraw_rejected_trx = _to_decimal(rejected_trx)
-        touched += 1
+    ).scalars().all()
+    if not rows:
+        return 0, 0, set()
 
-    saas_rows = (
-        await session.execute(
-            select(
-                func.count(SaaSOrder.id),
-                func.coalesce(func.sum(SaaSOrder.price), 0),
-            )
-            .where(
-                (
-                    (SaaSOrder.status == "ACTIVATED")
-                    | ((SaaSOrder.status == "PAID") & (SaaSOrder.order_type == "special"))
-                ),
-                SaaSOrder.created_at >= start_time,
-                SaaSOrder.created_at < end_time,
-            )
-        )
-    ).one()
-    saas_count, saas_usdt = saas_rows
-    if saas_count:
-        summary = await _get_or_create_summary(session, summary_date, 0)
-        summary.saas_paid_count = int(saas_count or 0)
-        summary.saas_paid_usdt = _to_decimal(saas_usdt)
-        touched += 1
+    deltas: dict[tuple[date, int], dict] = defaultdict(_zero_bucket)
+    locked_ids: list[int] = []
+    for row in rows:
+        locked_ids.append(row.id)
+        accumulate_fn(deltas, row)
 
-    return touched
+    touched_rows, touched_days = await _upsert_summary_deltas(session, deltas)
+    del_res = await session.execute(delete(model).where(model.id.in_(locked_ids)))
+    await session.commit()
+    return int(del_res.rowcount or 0), touched_rows, touched_days
 
 
 async def rollup_and_prune_financial_details(session: AsyncSession, now: Optional[datetime] = None) -> dict:
-    now = now or datetime.utcnow()
+    """
+    Exactly-Once 财务日报汇总与历史明细裁剪（修复 F-17，遵循 D-05）：
+    - 仅裁剪 created_at < cutoff_day 00:00:00 的已终态订单（保留最近 10 天明细）
+    - 同一事务内锁行 + 累加 Upsert + 删明细，兼容迟到终态单（如 15 天后裁决的 MANUAL_REVIEW）
+    - 财务日报保留 365 天（D-05）
+    """
+    now = now or utc_now()
     cutoff_day = (now - timedelta(days=FINANCIAL_DETAIL_RETENTION_DAYS)).date()
+    detail_cutoff = datetime.combine(cutoff_day, datetime.min.time())
+
     stats = {
         "summary_days": 0,
         "summary_rows": 0,
@@ -168,92 +172,124 @@ async def rollup_and_prune_financial_details(session: AsyncSession, now: Optiona
         "saas_deleted": 0,
         "summary_deleted": 0,
     }
+    all_touched_days: set[date] = set()
 
-    oldest_candidates = [
-        await session.scalar(
-            select(func.min(MicroDepositOrder.created_at)).where(MicroDepositOrder.status == "SUCCESS")
-        ),
-        await session.scalar(
-            select(func.min(EnergyOrder.created_at)).where(
-                EnergyOrder.status.in_(["SUCCESS", "FAILED_REFUNDED", "FAILED_SILENT"])
-            )
-        ),
-        await session.scalar(
-            select(func.min(WithdrawOrder.created_at)).where(WithdrawOrder.status.in_(["PAID", "REJECTED"]))
-        ),
-        await session.scalar(
-            select(func.min(SaaSOrder.created_at)).where(
-                SaaSOrder.status.in_(["ACTIVATED", "PAID"]),
-                SaaSOrder.order_type == "special",
-            )
-        ),
-        await session.scalar(
-            select(func.min(SaaSOrder.created_at)).where(
-                SaaSOrder.status == "ACTIVATED",
-                SaaSOrder.order_type == "clone",
-            )
-        ),
-    ]
-    oldest = min((dt for dt in oldest_candidates if dt is not None), default=None)
-    if oldest:
-        current_day = oldest.date()
-        while current_day < cutoff_day:
-            touched = await rollup_financial_details_for_day(session, current_day)
-            await session.commit()
-            if touched:
-                stats["summary_days"] += 1
-                stats["summary_rows"] += touched
-            current_day += timedelta(days=1)
-            await asyncio.sleep(0.05)
+    # 1. 微充成功单
+    def _acc_micro(deltas, row: MicroDepositOrder):
+        key = (row.created_at.date(), int(row.tenant_id or 0))
+        deltas[key]["deposit_success_count"] += 1
+        deltas[key]["deposit_trx"] += _to_decimal(row.expected_amount)
 
-    detail_cutoff = datetime.combine(cutoff_day, datetime.min.time())
-    delete_specs = [
-        (
-            "micro_deleted",
-            MicroDepositOrder,
-            MicroDepositOrder.status == "SUCCESS",
-            MicroDepositOrder.created_at < detail_cutoff,
-        ),
-        (
-            "energy_deleted",
-            EnergyOrder,
-            EnergyOrder.status.in_(["SUCCESS", "FAILED_REFUNDED", "FAILED_SILENT"]),
-            EnergyOrder.created_at < detail_cutoff,
-        ),
-        (
-            "withdraw_deleted",
-            WithdrawOrder,
-            WithdrawOrder.status.in_(["PAID", "REJECTED"]),
-            WithdrawOrder.created_at < detail_cutoff,
-        ),
-        (
-            "saas_deleted",
-            SaaSOrder,
-            (
-                (SaaSOrder.status == "ACTIVATED")
-                | ((SaaSOrder.status == "PAID") & (SaaSOrder.order_type == "special"))
-            ),
-            SaaSOrder.created_at < detail_cutoff,
-        ),
-    ]
+    while True:
+        deleted, touched, days = await _rollup_and_delete_batch(
+            session,
+            model=MicroDepositOrder,
+            where_clauses=[
+                MicroDepositOrder.status == "SUCCESS",
+                MicroDepositOrder.created_at.is_not(None),
+                MicroDepositOrder.created_at < detail_cutoff,
+            ],
+            accumulate_fn=_acc_micro,
+        )
+        if not deleted:
+            break
+        stats["micro_deleted"] += deleted
+        stats["summary_rows"] += touched
+        all_touched_days.update(days)
+        await asyncio.sleep(0.02)
 
-    for key, model, status_condition, time_condition in delete_specs:
-        while True:
-            ids = (
-                await session.execute(
-                    select(model.id)
-                    .where(status_condition, time_condition)
-                    .limit(ORDER_BATCH_SIZE)
-                )
-            ).scalars().all()
-            if not ids:
-                break
+    # 2. 能量终态单（不裁剪仍在 PROCESSING / MANUAL_REVIEW 的在途单）
+    def _acc_energy(deltas, row: EnergyOrder):
+        key = (row.created_at.date(), int(row.tenant_id or 0))
+        b = deltas[key]
+        if row.status == "SUCCESS":
+            b["energy_success_count"] += 1
+            b["energy_user_paid_trx"] += _to_decimal(row.total_user_deducted)
+            b["admin_cost_trx"] += _to_decimal(row.admin_base_cost)
+            b["tenant_profit_trx"] += _to_decimal(row.tenant_markup)
+        elif row.status == "FAILED_REFUNDED":
+            b["energy_refund_count"] += 1
+            b["energy_refund_trx"] += _to_decimal(row.total_user_deducted)
+        else:
+            b["energy_failed_count"] += 1
 
-            result = await session.execute(delete(model).where(model.id.in_(ids)))
-            await session.commit()
-            stats[key] += result.rowcount or 0
-            await asyncio.sleep(0.05)
+    while True:
+        deleted, touched, days = await _rollup_and_delete_batch(
+            session,
+            model=EnergyOrder,
+            where_clauses=[
+                EnergyOrder.status.in_(["SUCCESS", "FAILED_REFUNDED", "FAILED_SILENT", "FAILED_INSUFFICIENT_DEPOSIT"]),
+                EnergyOrder.created_at.is_not(None),
+                EnergyOrder.created_at < detail_cutoff,
+            ],
+            accumulate_fn=_acc_energy,
+        )
+        if not deleted:
+            break
+        stats["energy_deleted"] += deleted
+        stats["summary_rows"] += touched
+        all_touched_days.update(days)
+        await asyncio.sleep(0.02)
 
+    # 3. 提现终态单
+    def _acc_withdraw(deltas, row: WithdrawOrder):
+        key = (row.created_at.date(), int(row.tenant_id or 0))
+        b = deltas[key]
+        if row.status == "PAID":
+            b["withdraw_paid_count"] += 1
+            b["withdraw_paid_trx"] += _to_decimal(row.amount)
+        elif row.status == "REJECTED":
+            b["withdraw_rejected_count"] += 1
+            b["withdraw_rejected_trx"] += _to_decimal(row.amount)
+
+    while True:
+        deleted, touched, days = await _rollup_and_delete_batch(
+            session,
+            model=WithdrawOrder,
+            where_clauses=[
+                WithdrawOrder.status.in_(["PAID", "REJECTED"]),
+                WithdrawOrder.created_at.is_not(None),
+                WithdrawOrder.created_at < detail_cutoff,
+            ],
+            accumulate_fn=_acc_withdraw,
+        )
+        if not deleted:
+            break
+        stats["withdraw_deleted"] += deleted
+        stats["summary_rows"] += touched
+        all_touched_days.update(days)
+        await asyncio.sleep(0.02)
+
+    # 4. SaaS 终态已付订单（clone 必须 ACTIVATED，special / renew 支付即生效）
+    def _acc_saas(deltas, row: SaaSOrder):
+        key = (row.created_at.date(), 0)
+        deltas[key]["saas_paid_count"] += 1
+        deltas[key]["saas_paid_usdt"] += _to_decimal(row.price)
+
+    while True:
+        deleted, touched, days = await _rollup_and_delete_batch(
+            session,
+            model=SaaSOrder,
+            where_clauses=[
+                (
+                    (SaaSOrder.status == "ACTIVATED")
+                    | ((SaaSOrder.status == "PAID") & SaaSOrder.order_type.in_(["special", "renew"]))
+                ),
+                SaaSOrder.created_at.is_not(None),
+                SaaSOrder.created_at < detail_cutoff,
+            ],
+            accumulate_fn=_acc_saas,
+        )
+        if not deleted:
+            break
+        stats["saas_deleted"] += deleted
+        stats["summary_rows"] += touched
+        all_touched_days.update(days)
+        await asyncio.sleep(0.02)
+
+    stats["summary_days"] = len(all_touched_days)
+
+    # 5. 财务日报保留 365 天后裁剪 (D-05)
     summary_cutoff = now.date() - timedelta(days=FINANCIAL_SUMMARY_RETENTION_DAYS)
     while True:
         ids = (
@@ -269,56 +305,111 @@ async def rollup_and_prune_financial_details(session: AsyncSession, now: Optiona
         result = await session.execute(delete(FinancialDailySummary).where(FinancialDailySummary.id.in_(ids)))
         await session.commit()
         stats["summary_deleted"] += result.rowcount or 0
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.02)
 
     return stats
 
 
 async def expire_and_prune_stale_orders(session: AsyncSession, now: Optional[datetime] = None) -> dict:
-    now = now or datetime.utcnow()
+    """
+    两阶段超时未支付订单生命周期管理（遵循 D-05）：
+    - Phase 1: 超过 10 分钟仍未支付的 PENDING 订单标记为 EXPIRED（不直接物理删除，留存审计/客服核对）
+    - Phase 2: EXPIRED 订单保留 10 天后再分批物理清理
+    """
+    now = now or utc_now()
     stale_saas_threshold = now - timedelta(minutes=PENDING_ORDER_VALID_MINUTES)
+    expired_prune_cutoff = now - timedelta(days=EXPIRED_ORDER_RETENTION_DAYS)
+
     stats = {
+        "micro_expired": 0,
+        "saas_expired": 0,
         "micro_deleted": 0,
         "saas_deleted": 0,
     }
 
+    # Phase 1A: MicroDepositOrder PENDING -> EXPIRED
     while True:
-        stale_ids = (
+        pending_ids = (
             await session.execute(
                 select(MicroDepositOrder.id)
                 .where(
-                    MicroDepositOrder.status.in_(["PENDING", "EXPIRED"]),
+                    MicroDepositOrder.status == "PENDING",
                     MicroDepositOrder.expired_at < now,
                 )
                 .limit(ORDER_BATCH_SIZE)
             )
         ).scalars().all()
-        if not stale_ids:
+        if not pending_ids:
             break
-
-        result = await session.execute(delete(MicroDepositOrder).where(MicroDepositOrder.id.in_(stale_ids)))
+        res = await session.execute(
+            update(MicroDepositOrder)
+            .where(MicroDepositOrder.id.in_(pending_ids), MicroDepositOrder.status == "PENDING")
+            .values(status="EXPIRED")
+        )
         await session.commit()
-        stats["micro_deleted"] += result.rowcount or 0
-        await asyncio.sleep(0.05)
+        stats["micro_expired"] += res.rowcount or 0
+        await asyncio.sleep(0.02)
 
+    # Phase 1B: SaaSOrder PENDING -> EXPIRED
     while True:
-        stale_ids = (
+        pending_ids = (
             await session.execute(
                 select(SaaSOrder.id)
                 .where(
-                    SaaSOrder.status.in_(["PENDING", "EXPIRED"]),
+                    SaaSOrder.status == "PENDING",
                     SaaSOrder.created_at < stale_saas_threshold,
+                )
+                .limit(ORDER_BATCH_SIZE)
+            )
+        ).scalars().all()
+        if not pending_ids:
+            break
+        res = await session.execute(
+            update(SaaSOrder)
+            .where(SaaSOrder.id.in_(pending_ids), SaaSOrder.status == "PENDING")
+            .values(status="EXPIRED")
+        )
+        await session.commit()
+        stats["saas_expired"] += res.rowcount or 0
+        await asyncio.sleep(0.02)
+
+    # Phase 2A: 物理删除保留超过 10 天的 EXPIRED MicroDepositOrder
+    while True:
+        stale_ids = (
+            await session.execute(
+                select(MicroDepositOrder.id)
+                .where(
+                    MicroDepositOrder.status == "EXPIRED",
+                    MicroDepositOrder.expired_at < expired_prune_cutoff,
                 )
                 .limit(ORDER_BATCH_SIZE)
             )
         ).scalars().all()
         if not stale_ids:
             break
+        result = await session.execute(delete(MicroDepositOrder).where(MicroDepositOrder.id.in_(stale_ids)))
+        await session.commit()
+        stats["micro_deleted"] += result.rowcount or 0
+        await asyncio.sleep(0.02)
 
+    # Phase 2B: 物理删除保留超过 10 天的 EXPIRED SaaSOrder
+    while True:
+        stale_ids = (
+            await session.execute(
+                select(SaaSOrder.id)
+                .where(
+                    SaaSOrder.status == "EXPIRED",
+                    SaaSOrder.created_at < expired_prune_cutoff,
+                )
+                .limit(ORDER_BATCH_SIZE)
+            )
+        ).scalars().all()
+        if not stale_ids:
+            break
         result = await session.execute(delete(SaaSOrder).where(SaaSOrder.id.in_(stale_ids)))
         await session.commit()
         stats["saas_deleted"] += result.rowcount or 0
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.02)
 
     return stats
 
@@ -332,7 +423,7 @@ async def finalize_stale_special_orders(
     超时处理中订单（同时覆盖 DIRECT_SPECIAL* 与 BALANCE_*）统一转入 MANUAL_REVIEW，
     绝不在结果未知时自动退还代理本金或用户余额（修复 F-05、F-17、NEW-01）。
     """
-    now = now or datetime.utcnow()
+    now = now or utc_now()
     timeout_threshold = now - timedelta(seconds=SPECIAL_ORDER_TIMEOUT_SECONDS)
     total_moved = 0
     moved_order_ids: list[int] = []
@@ -368,7 +459,7 @@ async def finalize_stale_special_orders(
 
         await session.commit()
         total_moved += len(stale_orders)
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.02)
 
     if moved_order_ids:
         logging.warning(
@@ -399,7 +490,7 @@ reconcile_stale_processing_orders = finalize_stale_special_orders
 
 
 async def purge_processed_tx_history(session: AsyncSession, now: Optional[datetime] = None) -> int:
-    now = now or datetime.utcnow()
+    now = now or utc_now()
     threshold_time = now - timedelta(days=PROCESSED_TX_RETENTION_DAYS)
     deleted_count = 0
 
@@ -417,9 +508,10 @@ async def purge_processed_tx_history(session: AsyncSession, now: Optional[dateti
         result = await session.execute(delete(ProcessedTx).where(ProcessedTx.tx_hash.in_(stale_hashes)))
         await session.commit()
         deleted_count += result.rowcount or 0
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.02)
 
     return deleted_count
+
 
 async def run_cleanup_cron(
     session_maker,
@@ -427,9 +519,10 @@ async def run_cleanup_cron(
     engine=None,
     acquire_lock: bool = True,
     stop_event: Optional[asyncio.Event] = None,
+    bot=None,
 ):
     """
-    自动清理失效待支付单、过期防重放哈希、特价超时处理中订单（带单实例分布式锁保护）
+    自动清理失效待支付单、过期防重放哈希、超时处理中订单（带单实例分布式锁保护）
     """
     from models import engine as default_engine
     from services.instance_lock import CLEANUP_LEADER_LOCK, MySQLNamedLock
@@ -453,22 +546,22 @@ async def run_cleanup_cron(
 
             try:
                 async with session_maker() as session:
-                    now = datetime.utcnow()
+                    now = utc_now()
                     order_stats = await expire_and_prune_stale_orders(session, now=now)
-                    timeout_closed = await finalize_stale_special_orders(session, now=now)
+                    timeout_moved = await finalize_stale_special_orders(session, now=now, bot=bot)
                     processed_deleted = await purge_processed_tx_history(session, now=now)
                     financial_stats = await rollup_and_prune_financial_details(session, now=now)
 
-                if any(order_stats.values()) or timeout_closed or processed_deleted or any(financial_stats.values()):
+                if any(order_stats.values()) or timeout_moved or processed_deleted or any(financial_stats.values()):
                     logging.info(
                         "🧹 [Cleanup Cron] 本轮完成："
-                        f"微充删除 {order_stats['micro_deleted']} 条，"
-                        f"SaaS 删除 {order_stats['saas_deleted']} 条，"
-                        f"特价超时关闭 {timeout_closed} 条，"
-                        f"processed_txs 删除 {processed_deleted} 条，"
+                        f"微充过期 {order_stats['micro_expired']} / 删 {order_stats['micro_deleted']}，"
+                        f"SaaS 过期 {order_stats['saas_expired']} / 删 {order_stats['saas_deleted']}，"
+                        f"超时转人工核对 {timeout_moved} 条，"
+                        f"processed_txs 删 {processed_deleted} 条，"
                         f"汇总天数 {financial_stats['summary_days']} 天，"
-                        f"明细删除 {financial_stats['micro_deleted'] + financial_stats['energy_deleted'] + financial_stats['withdraw_deleted'] + financial_stats['saas_deleted']} 条，"
-                        f"旧汇总删除 {financial_stats['summary_deleted']} 条。"
+                        f"明细删 {financial_stats['micro_deleted'] + financial_stats['energy_deleted'] + financial_stats['withdraw_deleted'] + financial_stats['saas_deleted']} 条，"
+                        f"旧汇总删 {financial_stats['summary_deleted']} 条。"
                     )
 
             except asyncio.CancelledError:

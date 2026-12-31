@@ -169,6 +169,23 @@ class AuthMiddleware(BaseMiddleware):
                     else:
                         role = "guest"
 
+            # ================= 1.5 更新租户活跃心跳 (节流 1 小时写一次，修复 F-14) =================
+            if current_tenant is not None:
+                now_ts = utc_now()
+                last_seen = getattr(current_tenant, "last_active_time", None)
+                if last_seen is None or (now_ts - last_seen).total_seconds() >= 3600:
+                    try:
+                        from sqlalchemy import update
+                        await session.execute(
+                            update(Tenant)
+                            .where(Tenant.id == current_tenant.id)
+                            .values(last_active_time=now_ts)
+                        )
+                        await session.commit()
+                        current_tenant.last_active_time = now_ts
+                    except Exception:
+                        await session.rollback()
+
             # ================= 2. 注入上下文并放行 =================
             data["role"] = role
             data["is_master_bot"] = is_master_bot

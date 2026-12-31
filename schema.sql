@@ -76,6 +76,7 @@ CREATE TABLE `tenants` (
   `markup_65k` decimal(18,6) DEFAULT 0.000000,
   `markup_131k` decimal(18,6) DEFAULT 0.000000,
   `has_special_energy_right` tinyint(1) DEFAULT 0,
+  `special_expire_time` datetime DEFAULT NULL COMMENT '特价插件独立到期时间',
   `show_special_energy` tinyint(1) DEFAULT 1,
   `special_energy_address` varchar(34) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   `markup_special` decimal(18,6) DEFAULT 0.000000,

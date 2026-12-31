@@ -961,9 +961,23 @@ async def process_trx_transfer_atomic(
                     .where(SystemConfig.id == 1)
                     .execution_options(populate_existing=True)
                 )
+                now = utc_now()
                 if not tenant or not sys_config or not tenant.is_active or tenant.is_banned:
                     await tx_session.rollback()
                     return {"status": "tenant_inactive"}
+                if not tenant.has_special_energy_right:
+                    await tx_session.rollback()
+                    return {"status": "special_disabled"}
+                special_exp = getattr(tenant, "special_expire_time", None)
+                vip_valid = (
+                    (special_exp > now)
+                    if special_exp is not None
+                    else bool(tenant.expire_time and tenant.expire_time > now)
+                )
+                if not vip_valid:
+                    await tx_session.rollback()
+                    return {"status": "special_expired"}
+                tenant.last_active_time = now
 
                 exact_actual = as_trx_decimal(actual_trx_amount)
                 price_65k = as_trx_decimal(tenant.special_price_65k)
@@ -1240,11 +1254,41 @@ async def process_usdt_transfer_atomic(
             if hasattr(matched_saas, "tx_hash"):
                 matched_saas.tx_hash = tx_hash
 
+            mount_after_commit: Optional[tuple[int, str]] = None
+            new_expire_display: Optional[datetime] = None
+
             if matched_saas.order_type == "clone":
                 logging.info(
                     f"🎉 [授权到账] 用户 {matched_saas.tg_user_id} 已付款 {paid_days} 天克隆授权，等待提交 Bot Token 激活。"
                 )
+            elif matched_saas.order_type == "renew":
+                # D-02: 独立 renew 续费类型，仅延长主机器人 expire_time 并自动恢复未封禁子机器人挂载
+                existing_tenant = await tx_session.scalar(
+                    select(Tenant)
+                    .where(Tenant.owner_tg_id == matched_saas.tg_user_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if not existing_tenant:
+                    logging.error(f"❌ [Scanner] 用户 {matched_saas.tg_user_id} 没有租户，无法续费主机器人。")
+                    await tx_session.rollback()
+                    return {"status": "tenant_missing"}
+
+                now = utc_now()
+                if existing_tenant.expire_time and existing_tenant.expire_time > now:
+                    existing_tenant.expire_time += timedelta(days=paid_days)
+                else:
+                    existing_tenant.expire_time = now + timedelta(days=paid_days)
+                existing_tenant.last_active_time = now
+                if not getattr(existing_tenant, "is_banned", False):
+                    existing_tenant.is_active = True
+                    if existing_tenant.bot_token:
+                        mount_after_commit = (existing_tenant.id, existing_tenant.bot_token)
+                new_expire_display = existing_tenant.expire_time
+                logging.info(f"🎉 [续费到账] 租户 #{existing_tenant.id} 主机器人续期 {paid_days} 天，新到期: {new_expire_display}。")
+
             elif matched_saas.order_type == "special":
+                # D-02 + NEW-06: 特价插件仅延长独立 special_expire_time，绝不误延主 expire_time；若主机器人有效未封禁则自动挂载
                 existing_tenant = await tx_session.scalar(
                     select(Tenant)
                     .where(Tenant.owner_tg_id == matched_saas.tg_user_id)
@@ -1258,12 +1302,26 @@ async def process_usdt_transfer_atomic(
 
                 now = utc_now()
                 existing_tenant.has_special_energy_right = True
-                existing_tenant.is_active = True
-                if existing_tenant.expire_time and existing_tenant.expire_time > now:
-                    existing_tenant.expire_time += timedelta(days=paid_days)
+                existing_tenant.last_active_time = now
+                current_special_exp = getattr(existing_tenant, "special_expire_time", None)
+                if current_special_exp and current_special_exp > now:
+                    existing_tenant.special_expire_time = current_special_exp + timedelta(days=paid_days)
                 else:
-                    existing_tenant.expire_time = now + timedelta(days=paid_days)
-                logging.info(f"🎉 [授权下发] 已为租户 #{existing_tenant.id} 开通/续费特价插件 {paid_days} 天。")
+                    existing_tenant.special_expire_time = now + timedelta(days=paid_days)
+                new_expire_display = existing_tenant.special_expire_time
+
+                if (
+                    not getattr(existing_tenant, "is_banned", False)
+                    and existing_tenant.expire_time
+                    and existing_tenant.expire_time > now
+                ):
+                    existing_tenant.is_active = True
+                    if existing_tenant.bot_token:
+                        mount_after_commit = (existing_tenant.id, existing_tenant.bot_token)
+
+                logging.info(
+                    f"🎉 [授权下发] 租户 #{existing_tenant.id} 特价插件续期 {paid_days} 天，独立到期: {new_expire_display}。"
+                )
 
             tx_session.add(ProcessedTx(tx_hash=tx_hash))
             await tx_session.flush()
@@ -1274,6 +1332,8 @@ async def process_usdt_transfer_atomic(
                 paid_days,
                 actual_usdt,
                 tx_hash,
+                new_expire_display,
+                mount_after_commit,
             )
             await tx_session.commit()
 
@@ -1286,47 +1346,82 @@ async def process_usdt_transfer_atomic(
             logging.error(f"❌ [Scanner] SaaS USDT 持久化失败: {db_err}", exc_info=True)
             return {"status": "db_error", "error": str(db_err)}
 
-    if post_commit is not None and bot is not None:
-        order_id, order_type, tg_id_int, paid_days, amount_usdt, txid = post_commit
-        if order_type == "clone":
-            success_text = (
-                f"🎉 <b>支付成功，您的商铺授权已到账！</b>\n\n"
-                f"🛍️ <b>开通服务</b>：独立专属子机器人 ({paid_days}天)\n"
-                f"💵 <b>核销金额</b>：<code>{amount_usdt:g}</code> USDT\n"
-                f"🔗 <b>交易凭证</b>：<code>{txid}</code>\n\n"
-                f"👉 <b>请直接在下方粘贴您的 BotFather Token 以立刻点火启动机器人：</b>\n"
-                f"<i>(例如: 123456:ABC-DEF1234ghIkl-zyx57W2v...)</i>\n"
-                f"(发送 /cancel 可退出绑定)"
-            )
-            try:
-                from aiogram.fsm.storage.base import StorageKey
-                from aiogram.fsm.storage.redis import DefaultKeyBuilder, RedisStorage
-                from redis.asyncio import Redis
-                from config import REDIS_URL
+    if post_commit is not None:
+        order_id, order_type, tg_id_int, paid_days, amount_usdt, txid, exp_dt, mount_info = post_commit
 
-                r_client = Redis.from_url(REDIS_URL, decode_responses=True)
+        # 若租户此前停机且已满足挂载条件，尝试热挂载子机器人（NEW-06）
+        if mount_info is not None:
+            try:
+                from bot_manager import bot_manager
+                tid, tok = mount_info
+                if tid not in bot_manager._running_bots:
+                    await bot_manager.mount_bot(tid, tok)
+            except Exception as mount_err:
+                logging.warning("⚠️ [Scanner] 续费/开通后热挂载子机器人失败: %s", mount_err)
+
+        if bot is not None:
+            reply_markup = None
+            if order_type == "clone":
+                from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+                reply_markup = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="🤖 立即绑定我的 Bot Token", callback_data=f"bind_paid_clone:{order_id}")]
+                    ]
+                )
+                success_text = (
+                    f"🎉 <b>支付成功，您的商铺授权已到账！</b>\n\n"
+                    f"🛍️ <b>开通服务</b>：独立专属子机器人 ({paid_days}天)\n"
+                    f"💵 <b>核销金额</b>：<code>{amount_usdt:g}</code> USDT\n"
+                    f"🔗 <b>交易凭证</b>：<code>{txid}</code>\n\n"
+                    f"👉 <b>请点击下方按钮或直接粘贴您的 BotFather Token 以立刻启动机器人：</b>\n"
+                    f"<i>(例如: 123456:ABC-DEF1234ghIkl-zyx57W2v...)</i>\n"
+                    f"(发送 /cancel 可退出绑定)"
+                )
                 try:
-                    r_storage = RedisStorage(r_client, key_builder=DefaultKeyBuilder(with_bot_id=True))
-                    s_key = StorageKey(bot_id=bot.id, chat_id=tg_id_int, user_id=tg_id_int, dest_bot_id=bot.id)
-                    await r_storage.set_state(key=s_key, state="CloneBotFSM:waiting_for_token")
-                    await r_storage.set_data(key=s_key, data={"order_id": order_id, "days": paid_days})
-                    logging.info(f"✅ [Scanner] FSM 状态跨进程注入成功！(User: {tg_id_int})")
-                finally:
-                    await r_client.aclose()
-            except Exception as fsm_err:
-                logging.error(f"❌ [Scanner] 跨进程注入 FSM 失败: {fsm_err}")
-        else:
-            success_text = (
-                f"🎉 <b>支付成功，您的特权已到账！</b>\n\n"
-                f"🛍️ <b>开通服务</b>：增值功能插件 ({paid_days}天)\n"
-                f"💵 <b>核销金额</b>：<code>{amount_usdt:g}</code> USDT\n"
-                f"🔗 <b>交易凭证</b>：<code>{txid}</code>\n\n"
-                f"🚀 <b>下一步：请立刻前往主菜单点击【⚙️ 特价设置】开启特权！</b>"
-            )
-        try:
-            await bot.send_message(chat_id=tg_id_int, text=success_text, parse_mode="HTML")
-        except Exception:
-            pass
+                    from aiogram.fsm.storage.base import StorageKey
+                    from aiogram.fsm.storage.redis import DefaultKeyBuilder, RedisStorage
+                    from redis.asyncio import Redis
+                    from config import REDIS_URL
+
+                    r_client = Redis.from_url(REDIS_URL, decode_responses=True)
+                    try:
+                        r_storage = RedisStorage(r_client, key_builder=DefaultKeyBuilder(with_bot_id=True))
+                        s_key = StorageKey(bot_id=bot.id, chat_id=tg_id_int, user_id=tg_id_int, dest_bot_id=bot.id)
+                        await r_storage.set_state(key=s_key, state="CloneBotFSM:waiting_for_token")
+                        await r_storage.set_data(key=s_key, data={"order_id": order_id, "days": paid_days})
+                        logging.info(f"✅ [Scanner] FSM 状态跨进程注入成功！(User: {tg_id_int})")
+                    finally:
+                        await r_client.aclose()
+                except Exception as fsm_err:
+                    logging.warning(f"⚠️ [Scanner] 跨进程注入 FSM 失败（已提供数据库按钮兜底）: {fsm_err}")
+            elif order_type == "renew":
+                exp_str = exp_dt.strftime("%Y-%m-%d %H:%M") if exp_dt else "-"
+                success_text = (
+                    f"🎉 <b>主机器人续费成功！</b>\n\n"
+                    f"🛍️ <b>续期时长</b>：{paid_days} 天\n"
+                    f"⏳ <b>最新到期时间</b>：<code>{exp_str}</code> (UTC)\n"
+                    f"💵 <b>核销金额</b>：<code>{amount_usdt:g}</code> USDT\n"
+                    f"🔗 <b>交易凭证</b>：<code>{txid}</code>"
+                )
+            else:
+                exp_str = exp_dt.strftime("%Y-%m-%d %H:%M") if exp_dt else "-"
+                success_text = (
+                    f"🎉 <b>支付成功，您的特价插件特权已到账！</b>\n\n"
+                    f"🛍️ <b>开通服务</b>：增值功能插件 ({paid_days}天)\n"
+                    f"⏳ <b>特价插件到期时间</b>：<code>{exp_str}</code> (UTC)\n"
+                    f"💵 <b>核销金额</b>：<code>{amount_usdt:g}</code> USDT\n"
+                    f"🔗 <b>交易凭证</b>：<code>{txid}</code>\n\n"
+                    f"🚀 <b>下一步：请前往主菜单点击【⚙️ 特价设置】配置您的专属特价参数！</b>"
+                )
+            try:
+                await bot.send_message(
+                    chat_id=tg_id_int,
+                    text=success_text,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
 
     return {"status": "processed"}
 

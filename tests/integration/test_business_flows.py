@@ -220,36 +220,64 @@ async def test_manual_review_success_books_profit(db_session):
 
 
 @pytest.mark.asyncio
-async def test_cleanup_deletes_expired_pending_orders_after_ten_minutes(db_session):
-    old_time = datetime.utcnow() - timedelta(minutes=11)
-    micro_order = MicroDepositOrder(
+async def test_cleanup_marks_expired_then_prunes_after_ten_days(db_session):
+    """Per frozen business rule D-05: unpaid PENDING orders become EXPIRED after 10 min and are retained 10 days before deletion."""
+    now = datetime.utcnow()
+    recent_expired_time = now - timedelta(minutes=11)
+    old_expired_time = now - timedelta(days=11)
+
+    recent_micro = MicroDepositOrder(
         tenant_id=1,
         user_id=1,
         base_amount=10,
         fractional_amount=Decimal("0.125"),
         expected_amount=Decimal("10.125"),
         status="PENDING",
-        created_at=old_time,
-        expired_at=old_time,
+        created_at=recent_expired_time,
+        expired_at=recent_expired_time,
     )
-    saas_order = SaaSOrder(
+    recent_saas = SaaSOrder(
         tg_user_id=1001,
         order_type="clone",
         days="30",
         price=Decimal("29.90"),
         status="PENDING",
-        created_at=old_time,
+        created_at=recent_expired_time,
     )
-    db_session.add_all([micro_order, saas_order])
+    old_micro = MicroDepositOrder(
+        tenant_id=1,
+        user_id=1,
+        base_amount=20,
+        fractional_amount=Decimal("0.225"),
+        expected_amount=Decimal("20.225"),
+        status="EXPIRED",
+        created_at=old_expired_time,
+        expired_at=old_expired_time,
+    )
+    old_saas = SaaSOrder(
+        tg_user_id=1001,
+        order_type="clone",
+        days="30",
+        price=Decimal("39.90"),
+        status="EXPIRED",
+        created_at=old_expired_time,
+    )
+    db_session.add_all([recent_micro, recent_saas, old_micro, old_saas])
     await db_session.commit()
 
-    stats = await expire_and_prune_stale_orders(db_session, now=datetime.utcnow())
+    stats = await expire_and_prune_stale_orders(db_session, now=now)
     await db_session.commit()
+    await db_session.refresh(recent_micro)
+    await db_session.refresh(recent_saas)
 
+    assert stats["micro_expired"] == 1
+    assert stats["saas_expired"] == 1
     assert stats["micro_deleted"] == 1
     assert stats["saas_deleted"] == 1
-    assert await db_session.get(MicroDepositOrder, micro_order.id) is None
-    assert await db_session.get(SaaSOrder, saas_order.id) is None
+    assert recent_micro.status == "EXPIRED"
+    assert recent_saas.status == "EXPIRED"
+    assert await db_session.get(MicroDepositOrder, old_micro.id) is None
+    assert await db_session.get(SaaSOrder, old_saas.id) is None
 
 
 @pytest.mark.asyncio
@@ -393,15 +421,16 @@ async def test_financial_details_roll_up_to_daily_summary_then_delete(db_session
 
 
 @pytest.mark.asyncio
-async def test_financial_daily_summary_is_deleted_after_one_month(db_session):
+async def test_financial_daily_summary_is_deleted_after_retention_window(db_session):
+    """Per D-05, financial_daily_summaries are retained for 365 days."""
     old_summary = FinancialDailySummary(
-        summary_date=(datetime.utcnow() - timedelta(days=40)).date(),
+        summary_date=(datetime.utcnow() - timedelta(days=370)).date(),
         tenant_id=1,
         deposit_success_count=1,
         deposit_trx=Decimal("10"),
     )
     fresh_summary = FinancialDailySummary(
-        summary_date=(datetime.utcnow() - timedelta(days=20)).date(),
+        summary_date=(datetime.utcnow() - timedelta(days=40)).date(),
         tenant_id=1,
         deposit_success_count=1,
         deposit_trx=Decimal("5"),

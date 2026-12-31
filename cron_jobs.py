@@ -9,39 +9,39 @@ from models import Tenant, SystemConfig, ActivationCode
 from models import AsyncSessionLocal
 from bot_manager import bot_manager
 
-async def cleanup_zombie_tenants():
-    """僵尸租户与到期租户扫描清理引擎"""
-    logging.info("🧹 启动每日自动化扫描：僵尸租户与过期租户清理...")
-    
-    async with AsyncSessionLocal() as session:
-        sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
-        zombie_days = sys_config.zombie_tenant_days if sys_config else 30
-        
-        now = datetime.utcnow()
-        zombie_threshold = now - timedelta(days=zombie_days)
+from utils.time_utils import utc_now
 
+
+async def cleanup_zombie_tenants():
+    """
+    到期与封禁租户自动下线清理引擎（修复 F-14，遵循 D-04）：
+    - 严禁因 last_active_time 误删仍在有效付费期内（expire_time > now）的正常租户；
+    - 仅对已到期（expire_time < now）或已被封禁（is_banned = True）但仍标记 is_active = True 的租户执行子机器人卸载与停用；
+    - 不擅自新增未确认的宽限期或物理删除策略，保持已到期租户原有处理边界。
+    """
+    logging.info("🧹 启动每日自动化扫描：过期/封禁租户机器人下线清理...")
+
+    async with AsyncSessionLocal() as session:
+        now = utc_now()
         stmt = select(Tenant).where(
-            Tenant.is_active == 1,
-            (Tenant.expire_time < now) | (Tenant.last_active_time < zombie_threshold)
+            Tenant.is_active == True,
+            (Tenant.expire_time < now) | (Tenant.is_banned == True),
         )
         target_tenants = (await session.scalars(stmt)).all()
 
         if not target_tenants:
-            logging.info("✨ 今日扫描完毕，暂无需要清理的僵尸/过期租户。")
+            logging.info("✨ 今日扫描完毕，暂无需要下线的过期或封禁租户。")
             return
 
         for tenant in target_tenants:
-         reason = "套餐过期" if tenant.expire_time < now else f"连续 {zombie_days} 天无交互"
-         logging.info(f"☠️ 发现僵尸租户 (ID: {tenant.id}), 原因: {reason}。正在执行剥离程序...")
-         
-         await bot_manager.unmount_bot(tenant.id)
-         tenant.is_active = 0
-         
-         # 🛡️ SRE 加固：加入漏斗节流阀，防并发下线请求瞬间打爆 Telegram API 限流
-         await asyncio.sleep(0.5)
+            reason = "风控封禁" if getattr(tenant, "is_banned", False) else "主套餐已到期"
+            logging.info(f"☠️ 下线租户 (ID: {tenant.id}), 原因: {reason}。正在执行卸载程序...")
+            await bot_manager.unmount_bot(tenant.id)
+            tenant.is_active = False
+            await asyncio.sleep(0.5)
 
         await session.commit()
-        logging.info(f"✅ 僵尸清理任务完成，共清理 {len(target_tenants)} 个租户。")
+        logging.info(f"✅ 租户生命周期清理完成，共下线 {len(target_tenants)} 个过期/封禁租户。")
 
 # ==================== 【新增】废弃卡密自动销毁任务 ====================
 async def cleanup_expired_unused_codes():
@@ -49,15 +49,11 @@ async def cleanup_expired_unused_codes():
     logging.info("🗑️ 启动自动清理：超过 10 天未使用的废弃卡密...")
     
     async with AsyncSessionLocal() as session:
-        # 计算 10 天前的时间阈值
-        threshold_time = datetime.utcnow() - timedelta(days=10)
-        
-        # 执行硬删除 (DELETE FROM activation_codes WHERE is_used = False AND created_at < threshold)
+        threshold_time = utc_now() - timedelta(days=10)
         stmt = delete(ActivationCode).where(
             ActivationCode.is_used == False,
             ActivationCode.created_at < threshold_time
         )
-        
         result = await session.execute(stmt)
         await session.commit()
         

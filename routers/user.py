@@ -92,37 +92,45 @@ def get_active_special_offer(sys_config, current_tenant):
     """
     返回: (show_special, special_address, price_65k, price_131k, duration_val)
     """
+    from utils.time_utils import utc_now
+
     show_special = False
     special_address = ""
     price_65k = 0.0
     price_131k = 0.0
-    duration_val = "5m" # 默认/兜底均为 5分钟
+    duration_val = "5m"  # 默认/兜底均为 5分钟
 
-    # 1. 超管全局兜底（💡 修复：剔除全局授权开关的误伤限制）
+    # 1. 超管全局兜底
     g_65k = float(getattr(sys_config, 'special_base_cost_65k', 0.0) or 0.0)
     g_131k = float(getattr(sys_config, 'special_base_cost_131k', 0.0) or 0.0)
     g_addr = getattr(sys_config, 'global_special_address', "")
 
-    # 只要超管设置了价格(>0)且填写了收款地址，全局特价即为开启状态！
     if (g_65k > 0 or g_131k > 0) and g_addr:
         show_special = True
         special_address = g_addr
         price_65k = g_65k
         price_131k = g_131k
 
-    # 2. 租户自定义覆盖 (Override)
+    # 2. 租户自定义覆盖 (严格校验独立 special_expire_time；NULL 保留 D-03 人工核定兼容)
     if current_tenant and getattr(current_tenant, 'has_special_energy_right', False):
-        t_65k = float(getattr(current_tenant, 'special_price_65k', 0.0) or 0.0)
-        t_131k = float(getattr(current_tenant, 'special_price_131k', 0.0) or 0.0)
-        t_addr = getattr(current_tenant, 'special_energy_address', "")
+        now = utc_now()
+        special_exp = getattr(current_tenant, "special_expire_time", None)
+        vip_active = (
+            (special_exp > now)
+            if special_exp is not None
+            else bool(current_tenant.expire_time and current_tenant.expire_time > now)
+        )
+        if vip_active:
+            t_65k = float(getattr(current_tenant, 'special_price_65k', 0.0) or 0.0)
+            t_131k = float(getattr(current_tenant, 'special_price_131k', 0.0) or 0.0)
+            t_addr = getattr(current_tenant, 'special_energy_address', "")
 
-        # 只有当 VIP 租户真真切切地设置了自己的价格和地址时，才覆盖超管的兜底数据
-        if (t_65k > 0 or t_131k > 0) and t_addr:
-            show_special = True
-            special_address = t_addr
-            price_65k = t_65k
-            price_131k = t_131k
-            duration_val = getattr(current_tenant, "special_energy_duration", "1h")
+            if (t_65k > 0 or t_131k > 0) and t_addr:
+                show_special = True
+                special_address = t_addr
+                price_65k = t_65k
+                price_131k = t_131k
+                duration_val = getattr(current_tenant, "special_energy_duration", "1h")
 
     return show_special, special_address, price_65k, price_131k, duration_val
 # =========================================================
@@ -1119,6 +1127,35 @@ def get_user_router() -> Router:
         await message.answer(intro_text, parse_mode="HTML")
         await state.set_state(CloneBotFSM.waiting_for_token)
         await state.update_data(order_id=paid_order.id, days=int(paid_order.days))
+
+    @router.callback_query(F.data.startswith("bind_paid_clone:"))
+    async def cb_bind_paid_clone(call: CallbackQuery, state: FSMContext, session: AsyncSession, is_master_bot: bool = False):
+        """数据库驱动的克隆绑定兜底入口（即使 Redis 跨进程注入失败或重启依然可顺利绑定）"""
+        if not is_master_bot:
+            return await call.answer("❌ 请在母平台机器人内完成绑定。", show_alert=True)
+        parts = call.data.split(":")
+        if len(parts) != 2 or not parts[1].isdigit():
+            return await call.answer("❌ 订单参数非法。", show_alert=True)
+        order_id = int(parts[1])
+        paid_order = await session.scalar(
+            select(SaaSOrder).where(
+                SaaSOrder.id == order_id,
+                SaaSOrder.tg_user_id == call.from_user.id,
+                SaaSOrder.order_type == "clone",
+                SaaSOrder.status == "PAID",
+            )
+        )
+        if not paid_order:
+            return await call.answer("⚠️ 该订单不存在或已激活完成，无需重复绑定。", show_alert=True)
+
+        await state.set_state(CloneBotFSM.waiting_for_token)
+        await state.update_data(order_id=paid_order.id, days=int(paid_order.days))
+        await call.message.answer(
+            f"🤖 <b>请发送您的 @BotFather Token 以绑定订单 #{paid_order.id} ({paid_order.days}天)：</b>\n"
+            "<i>(发送 /cancel 可退出绑定)</i>",
+            parse_mode="HTML",
+        )
+        await call.answer()
 
     # 2. Token 接收、排重、核销与动态点火
     @router.message(CloneBotFSM.waiting_for_token)
