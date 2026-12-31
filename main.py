@@ -70,7 +70,7 @@ async def init_system_config():
 async def startup_all_active_bots():
     logging.info("🔄 正在从数据库加载存活的租户机器人矩阵...")
     async with AsyncSessionLocal() as session:
-        stmt = select(Tenant).where(Tenant.is_active == 1)
+        stmt = select(Tenant).where(Tenant.is_active == True, Tenant.is_banned == False)
         active_tenants = (await session.scalars(stmt)).all()
         
     success_count = 0

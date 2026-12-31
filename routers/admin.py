@@ -970,9 +970,18 @@ async def trigger_set_special_address(call: CallbackQuery, state: FSMContext):
 
 @admin_router.message(AdminConfigFSM.wait_special_address)
 async def save_special_address(message: Message, state: FSMContext, session: AsyncSession):
-    addr = message.text.strip()
-    if not is_valid_tron_address(addr):
-        return await message.answer("❌ 地址格式不正确！必须是以大写 T 开头的 34 位波场地址。")
+    from utils.address_guard import validate_platform_address_change
+
+    if not message.text:
+        return await message.answer("❌ 请输入有效的文本格式波场地址，或发送 /cancel 取消。")
+    if message.text.strip().lower() == "/cancel":
+        await state.clear()
+        return await message.answer("✅ 操作已取消。")
+
+    ok, err_msg, addr = await validate_platform_address_change(session, message.text, role="global_special")
+    if not ok or not addr:
+        return await message.answer(err_msg)
+
     await session.execute(update(SystemConfig).where(SystemConfig.id == 1).values(global_special_address=addr))
     await session.commit()
     await message.answer(f"✅ <b>修改成功！</b>兜底特价地址已更新为：\n<code>{addr}</code>", parse_mode="HTML")
@@ -987,9 +996,18 @@ async def trigger_set_master_wallet(call: CallbackQuery, state: FSMContext):
 
 @admin_router.message(AdminConfigFSM.wait_master_wallet)
 async def save_master_wallet(message: Message, state: FSMContext, session: AsyncSession):
-    addr = message.text.strip()
-    if not is_valid_tron_address(addr):
-        return await message.answer("❌ 地址格式不正确！必须是以大写 T 开头的 34 位波场地址。")
+    from utils.address_guard import validate_platform_address_change
+
+    if not message.text:
+        return await message.answer("❌ 请输入有效的文本格式波场地址，或发送 /cancel 取消。")
+    if message.text.strip().lower() == "/cancel":
+        await state.clear()
+        return await message.answer("✅ 操作已取消。")
+
+    ok, err_msg, addr = await validate_platform_address_change(session, message.text, role="master")
+    if not ok or not addr:
+        return await message.answer(err_msg)
+
     await session.execute(update(SystemConfig).where(SystemConfig.id == 1).values(master_receive_address=addr))
     await session.commit()
     await message.answer(f"✅ <b>修改成功！</b>\n资金现已转入新主收款地址：\n<code>{addr}</code>", parse_mode="HTML")
@@ -1613,17 +1631,18 @@ async def process_ban_tenant_id(message: Message, state: FSMContext, session: As
         
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [
-                InlineKeyboardButton(text="🚫 封禁此租户", callback_data="admin_exec_ban:ban"),
-                InlineKeyboardButton(text="✅ 解禁此租户", callback_data="admin_exec_ban:unban")
+                InlineKeyboardButton(text="🚫 封禁此租户", callback_data=f"admin_exec_ban:ban:{tenant.id}"),
+                InlineKeyboardButton(text="✅ 解禁此租户", callback_data=f"admin_exec_ban:unban:{tenant.id}")
             ],
-            [InlineKeyboardButton(text="🗑️ 彻底删除此租户", callback_data="admin_exec_delete")],
-            [InlineKeyboardButton(text="↩️ 取消操作", callback_data="admin_exec_ban:cancel")]
+            [InlineKeyboardButton(text="🗑️ 彻底删除此租户", callback_data=f"admin_exec_delete_ask:{tenant.id}")],
+            [InlineKeyboardButton(text="↩️ 取消操作", callback_data=f"admin_exec_ban:cancel:{tenant.id}")]
         ])
         
         await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
     except Exception as e:
-        await message.answer(f"❌ 系统检索异常：{str(e)}")
+        logging.error("❌ [Admin] 检索租户风控数据异常: %s", e, exc_info=True)
+        await message.answer("❌ 系统检索异常，请稍后重试。")
         await state.clear()
 # ----------------- 💸 手工资金调账 -----------------
 @admin_router.callback_query(F.data == "admin_manual_adjust_balance")
@@ -1635,6 +1654,8 @@ async def trigger_adjust_balance(call: CallbackQuery, state: FSMContext):
 # ----------------- 💸 手工资金调账 (双模检索) -----------------
 @admin_router.message(AdminConfigFSM.wait_adjust_tg_id)
 async def process_adjust_tg_id(message: Message, state: FSMContext, session: AsyncSession):
+    if not message.text:
+        return await message.answer("❌ 格式错误！请输入合法的纯数字 ID（系统ID 或 TG ID）：")
     try:
         input_val = int(message.text.strip())
     except ValueError:
@@ -1667,6 +1688,8 @@ async def process_adjust_tg_id(message: Message, state: FSMContext, session: Asy
 @admin_router.callback_query(F.data.startswith("admin_adj_type:"))
 async def process_adjust_type(call: CallbackQuery, state: FSMContext):
     adj_type = call.data.split(":")[1]
+    if adj_type not in ("add", "sub"):
+        return await call.answer("❌ 非法调账类型。", show_alert=True)
     await state.update_data(adjust_type=adj_type)
     await state.set_state(AdminConfigFSM.wait_adjust_amount)
     
@@ -1676,9 +1699,11 @@ async def process_adjust_type(call: CallbackQuery, state: FSMContext):
 
 @admin_router.message(AdminConfigFSM.wait_adjust_amount)
 async def process_adjust_amount(message: Message, state: FSMContext, session: AsyncSession):
+    if not message.text:
+        return await message.answer("❌ 金额格式错误！请输入大于 0 的有效数字：")
     try:
         amount = Decimal(message.text.strip())
-        if amount <= 0:
+        if not amount.is_finite() or amount <= 0:
             raise ValueError
     except Exception:
         return await message.answer("❌ 金额格式错误！请输入大于 0 的有效数字：")
@@ -1711,15 +1736,16 @@ async def process_adjust_amount(message: Message, state: FSMContext, session: As
             notification = f"🔔 <b>后台账目变动通知</b>\n\n系统管理员对您的账户进行了手工调账。\n🔹 资金变动：<code>{change_text}</code> TRX\n🔹 请知悉！"
             await message.bot.send_message(chat_id=tg_id, text=notification, parse_mode="HTML")
             notice_status = "且租户已成功收到变动提醒"
-        except Exception as tg_err:
-            notice_status = f"但由于其未启动母平台机器人导致通知未直接送达"
+        except Exception:
+            notice_status = "但由于其未启动母平台机器人导致通知未直接送达"
 
         await message.answer(f"✅ <b>手工调账成功！</b>\n\n租户: <code>{tg_id}</code>\n变动: <b>{change_text} TRX</b>\n{notice_status}。", parse_mode="HTML")
         await admin_menu_finance(message, session, state)
 
     except Exception as e:
         await session.rollback()
-        await message.answer(f"❌ 数据库操作异常：{str(e)}")
+        logging.error("❌ [Admin] 手工调账异常: %s", e, exc_info=True)
+        await message.answer("❌ 数据库操作异常，已安全回滚。")
         await state.clear()
 # ----------------- 🔄 一键手动同步 Netts 底价 (Callback 拦截) -----------------
 @admin_router.callback_query(F.data == "admin_sync_netts_price")
@@ -1767,109 +1793,221 @@ async def manual_sync_netts_price(call: CallbackQuery, session: AsyncSession, st
             
     except Exception as e:
         await session.rollback()
-        await call.answer(f"❌ 同步异常：{str(e)}", show_alert=True)
+        logging.error("❌ [Admin] 手动同步 Netts 底价异常: %s", e, exc_info=True)
+        await call.answer("❌ 同步异常，请查看后台日志。", show_alert=True)
         
-# ----------------- 🚫 租户封禁/解封步骤 2：提取内存并原子流转 -----------------
+# ----------------- 🚫 租户封禁/解封步骤 2：按回调显式 tenant_id 原子流转 (修复 F-24) -----------------
 @admin_router.callback_query(F.data.startswith("admin_exec_ban:"))
 async def process_ban_confirmation(call: CallbackQuery, state: FSMContext, session: AsyncSession):
-    # 解析意图 (ban, unban, cancel)
-    action = call.data.split(":")[1]
-    
-    # 1. ⚡ 从 FSM 缓存/内存中提取先前暂存的租户物理数据
-    state_data = await state.get_data()
-    tenant_id = state_data.get("target_tenant_id")
-    owner_tg_id = state_data.get("target_owner_tg_id")
-    
-    # 防呆校验：如果 FSM 数据因为服务器重启或超长等待导致 Session/State 丢失
-    if not tenant_id or not owner_tg_id:
-        await state.clear()
-        return await call.answer("⚠️ 缓存已超时失效，请重新在主菜单发起封禁流！", show_alert=True)
-        
-    # 取消逻辑
+    from bot_manager import bot_manager
+    from utils.time_utils import utc_now
+
+    parts = call.data.split(":")
+    if len(parts) < 2:
+        return await call.answer("❌ 参数错误。", show_alert=True)
+    action = parts[1]
+
     if action == "cancel":
         await state.clear()
         await call.message.edit_text("↩️ <b>操作已取消</b>\n未对租户状态进行任何修改。", parse_mode="HTML")
         return await call.answer()
-        
+
+    if len(parts) != 3 or not parts[2].isdigit():
+        return await call.answer("⚠️ 该风控卡片已过期，请重新检索目标租户。", show_alert=True)
+    tenant_id = int(parts[2])
+
     try:
-        # 2. 从数据库提取最新的租户 ORM 实体
-        tenant = await session.get(Tenant, tenant_id)
+        tenant = await session.scalar(
+            select(Tenant)
+            .where(Tenant.id == tenant_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         if not tenant:
             await state.clear()
-            return await call.answer("❌ 提单失败：该租户数据可能已被其他进程物理删除！", show_alert=True)
-            
-        # 3. 按照意图进行状态流转
+            return await call.answer("❌ 操作失败：该租户数据已被删除！", show_alert=True)
+
+        owner_tg_id = tenant.owner_tg_id
+
         if action == "ban":
             if getattr(tenant, "is_banned", False):
                 await call.answer("⚠️ 该租户此前已处于封禁状态，无需重复封禁！", show_alert=True)
-                await call.message.edit_text(f"⚠️ 租户 <code>{owner_tg_id}</code> 此前已是封禁状态，操作未变更。", parse_mode="HTML")
+                await call.message.edit_text(f"⚠️ 租户 <code>{owner_tg_id}</code> (ID: {tenant_id}) 此前已是封禁状态。", parse_mode="HTML")
                 await state.clear()
                 return
-                
+
             tenant.is_banned = True
-            msg_result = f"❌ <b>强行封禁成功！</b>\n\n租户 <code>{owner_tg_id}</code> (系统ID: {tenant_id}) 已被管理员强行封禁，其所有子机器人将停止响应！"
-            
+            tenant.is_active = False
+            await session.commit()
+            await bot_manager.unmount_bot(tenant_id)
+            msg_result = (
+                f"❌ <b>强行封禁成功！</b>\n\n"
+                f"租户 <code>{owner_tg_id}</code> (系统ID: {tenant_id}) 已被封禁，状态已冻结且子机器人已立即下线！"
+            )
+
         elif action == "unban":
             if not getattr(tenant, "is_banned", False):
                 await call.answer("⚠️ 该租户当前处于正常状态，无需重复解封！", show_alert=True)
-                await call.message.edit_text(f"⚠️ 租户 <code>{owner_tg_id}</code> 当前状态正常，无需重复解封。", parse_mode="HTML")
+                await call.message.edit_text(f"⚠️ 租户 <code>{owner_tg_id}</code> (ID: {tenant_id}) 当前状态正常。", parse_mode="HTML")
                 await state.clear()
                 return
-                
-            tenant.is_banned = False
-            msg_result = f"🟢 <b>解除封禁成功！</b>\n\n租户 <code>{owner_tg_id}</code> (系统ID: {tenant_id}) 限制已解除，服务已恢复正常使用。"
 
-        # 4. 强制提交并彻底清空 FSM 状态
-        await session.commit()
+            tenant.is_banned = False
+            should_mount = bool(tenant.expire_time and tenant.expire_time > utc_now())
+            if should_mount:
+                tenant.is_active = True
+            bot_token_to_mount = tenant.bot_token
+            await session.commit()
+            if should_mount and bot_token_to_mount:
+                await bot_manager.mount_bot(tenant_id, bot_token_to_mount)
+            msg_result = (
+                f"🟢 <b>解除封禁成功！</b>\n\n"
+                f"租户 <code>{owner_tg_id}</code> (系统ID: {tenant_id}) 限制已解除"
+                f"{'，子机器人已重新上线。' if should_mount else '（当前套餐已过期，续费后将重新上线）。'}"
+            )
+        else:
+            return await call.answer("❌ 未知风控动作。", show_alert=True)
+
         await state.clear()
-        
-        # 5. 【防止连击核心】：更新原消息，移除内联键盘 (防止超管回滚或重复点击导致冲突)
         await call.message.edit_text(msg_result, parse_mode="HTML")
         await call.answer("风控意图执行完毕")
 
     except Exception as e:
         await session.rollback()
-        await call.answer(f"❌ 事务提交异常，已安全回滚：{str(e)}", show_alert=True)
+        logging.error("❌ [Admin] 封禁/解封租户 #%s 异常: %s", tenant_id, e, exc_info=True)
+        await call.answer("❌ 事务提交异常，已安全回滚。", show_alert=True)
         await state.clear()
-        
+
+
 # =====================================================================
-# 新增独立逻辑：彻底删除租户与清理机器人的回调拦截
+# 新增两步确认安全删除租户（防错删其他租户与未结清资金，修复 F-24）
 # =====================================================================
-@admin_router.callback_query(F.data == "admin_exec_delete")
+@admin_router.callback_query(F.data.startswith("admin_exec_delete_ask:"))
+async def ask_delete_tenant(call: CallbackQuery, session: AsyncSession):
+    parts = call.data.split(":")
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await call.answer("⚠️ 参数非法，请重新检索租户。", show_alert=True)
+    tenant_id = int(parts[1])
+
+    tenant = await session.get(Tenant, tenant_id)
+    if not tenant:
+        return await call.answer("❌ 该租户不存在或已被删除。", show_alert=True)
+
+    user_bal_sum = await session.scalar(
+        select(func.coalesce(func.sum(User.balance), 0)).where(User.tenant_id == tenant_id)
+    ) or Decimal("0")
+    pending_wd = await session.scalar(
+        select(func.count(WithdrawOrder.id)).where(
+            WithdrawOrder.tenant_id == tenant_id, WithdrawOrder.status == "PENDING"
+        )
+    ) or 0
+    open_energy = await session.scalar(
+        select(func.count(EnergyOrder.id)).where(
+            EnergyOrder.tenant_id == tenant_id,
+            EnergyOrder.status.in_(["PROCESSING", "MANUAL_REVIEW"]),
+        )
+    ) or 0
+
+    blockers = []
+    if Decimal(str(tenant.deposit_balance or 0)) > 0:
+        blockers.append(f"进货本金余额 {format_amount(tenant.deposit_balance)} TRX")
+    if Decimal(str(tenant.profit_balance or 0)) > 0:
+        blockers.append(f"未提现利润 {format_amount(tenant.profit_balance)} TRX")
+    if Decimal(str(user_bal_sum)) > 0:
+        blockers.append(f"名下散客总余额 {format_amount(user_bal_sum)} TRX")
+    if pending_wd > 0:
+        blockers.append(f"{pending_wd} 笔待审核提现单")
+    if open_energy > 0:
+        blockers.append(f"{open_energy} 笔在途/待核对能量订单")
+
+    if blockers:
+        await call.message.edit_text(
+            f"🚫 <b>禁止删除租户 #{tenant.id} (TG: <code>{tenant.owner_tg_id}</code>)</b>\n\n"
+            f"检测到以下未结清资金或活跃工单，为防止账目丢失，请先清零/处理后再删除（可先封禁下线）：\n"
+            + "\n".join(f"• {b}" for b in blockers),
+            parse_mode="HTML",
+        )
+        return await call.answer("存在未结清资金/订单，已阻止删除", show_alert=True)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⚠️ 确认永久删除此租户", callback_data=f"admin_exec_delete_confirm:{tenant.id}")],
+        [InlineKeyboardButton(text="↩️ 取消操作", callback_data=f"admin_exec_ban:cancel:{tenant.id}")],
+    ])
+    await call.message.edit_text(
+        f"⚠️ <b>二次确认：永久删除租户 #{tenant.id}</b>\n\n"
+        f"🔹 Telegram ID：<code>{tenant.owner_tg_id}</code>\n"
+        f"🔹 资金与在途订单核查：<b>全部已清零</b>\n\n"
+        f"删除后不可恢复，其子机器人将立即下线。确认继续？",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin_exec_delete_confirm:"))
 async def process_delete_tenant(call: CallbackQuery, state: FSMContext, session: AsyncSession):
-    # 1. ⚡ 从 FSM 缓存中提取暂存的租户物理数据
-    state_data = await state.get_data()
-    tenant_id = state_data.get("target_tenant_id")
-    owner_tg_id = state_data.get("target_owner_tg_id")
-    
-    # 防呆校验
-    if not tenant_id or not owner_tg_id:
-        await state.clear()
-        return await call.answer("⚠️ 缓存已超时失效，请重新在主菜单发起操作！", show_alert=True)
-        
+    from bot_manager import bot_manager
+
+    parts = call.data.split(":")
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await call.answer("❌ 参数非法。", show_alert=True)
+    tenant_id = int(parts[1])
+
     try:
-        # 2. 从数据库提取最新的租户 ORM 实体
-        tenant = await session.get(Tenant, tenant_id)
+        tenant = await session.scalar(
+            select(Tenant)
+            .where(Tenant.id == tenant_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         if not tenant:
             await state.clear()
             return await call.answer("❌ 删除失败：该租户数据已被清理！", show_alert=True)
-            
-        # 3. 卸载正在运行的机器人（局部引入 bot_manager 避免顶部循环引用）
-        from bot_manager import bot_manager
-        await bot_manager.unmount_bot(tenant_id)
-        
-        # 4. 彻底清理数据库（SQLAlchemy 关联了 ON DELETE CASCADE 会自动清理该租户名下的 user 表等流水数据）
+
+        # 再次在行锁内复核未结清资金与活跃订单，防止确认间隔期间出现新账
+        user_bal_sum = await session.scalar(
+            select(func.coalesce(func.sum(User.balance), 0)).where(User.tenant_id == tenant_id)
+        ) or Decimal("0")
+        pending_wd = await session.scalar(
+            select(func.count(WithdrawOrder.id)).where(
+                WithdrawOrder.tenant_id == tenant_id, WithdrawOrder.status == "PENDING"
+            )
+        ) or 0
+        open_energy = await session.scalar(
+            select(func.count(EnergyOrder.id)).where(
+                EnergyOrder.tenant_id == tenant_id,
+                EnergyOrder.status.in_(["PROCESSING", "MANUAL_REVIEW"]),
+            )
+        ) or 0
+        if (
+            Decimal(str(tenant.deposit_balance or 0)) > 0
+            or Decimal(str(tenant.profit_balance or 0)) > 0
+            or Decimal(str(user_bal_sum)) > 0
+            or pending_wd > 0
+            or open_energy > 0
+        ):
+            await session.rollback()
+            return await call.answer("🚫 租户存在未结清余额或活跃订单，已拒绝删除！", show_alert=True)
+
+        owner_tg_id = tenant.owner_tg_id
+        # 仅失效该租户名下未支付微充挂单，不碰其他租户数据
+        await session.execute(
+            update(MicroDepositOrder)
+            .where(MicroDepositOrder.tenant_id == tenant_id, MicroDepositOrder.status == "PENDING")
+            .values(status="EXPIRED")
+        )
         await session.delete(tenant)
         await session.commit()
+        await bot_manager.unmount_bot(tenant_id)
         await state.clear()
-        
-        # 5. 更新原消息卡片，移除内联键盘
-        msg_result = f"✅ <b>删除成功！</b>\n\n租户 <code>{owner_tg_id}</code> (系统ID: {tenant_id}) 的数据已彻底清除，绑定的机器人已安全下线。"
+
+        msg_result = f"✅ <b>删除成功！</b>\n\n租户 <code>{owner_tg_id}</code> (系统ID: {tenant_id}) 的数据已安全清除，绑定的机器人已下线。"
         await call.message.edit_text(msg_result, parse_mode="HTML")
         await call.answer("租户数据与机器人销毁完毕")
 
     except Exception as e:
         await session.rollback()
-        await call.answer(f"❌ 删除异常，已安全回滚：{str(e)}", show_alert=True)
+        logging.error("❌ [Admin] 删除租户 #%s 异常: %s", tenant_id, e, exc_info=True)
+        await call.answer("❌ 删除异常，已安全回滚。", show_alert=True)
         await state.clear()
         

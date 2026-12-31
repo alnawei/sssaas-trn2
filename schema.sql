@@ -77,7 +77,7 @@ CREATE TABLE `tenants` (
   `markup_131k` decimal(18,6) DEFAULT 0.000000,
   `has_special_energy_right` tinyint(1) DEFAULT 0,
   `show_special_energy` tinyint(1) DEFAULT 1,
-  `special_energy_address` varchar(34) DEFAULT NULL,
+  `special_energy_address` varchar(34) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   `markup_special` decimal(18,6) DEFAULT 0.000000,
   `created_at` datetime DEFAULT NULL,
   `is_banned` tinyint(1) DEFAULT 0,
@@ -86,7 +86,8 @@ CREATE TABLE `tenants` (
   `special_energy_duration` varchar(10) NOT NULL DEFAULT '1h' COMMENT '特价能量下发时效',
   PRIMARY KEY (`id`),
   UNIQUE KEY `owner_tg_id` (`owner_tg_id`),
-  UNIQUE KEY `bot_token` (`bot_token`)
+  UNIQUE KEY `bot_token` (`bot_token`),
+  UNIQUE KEY `uq_tenants_special_energy_address` (`special_energy_address`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 CREATE TABLE `users` (

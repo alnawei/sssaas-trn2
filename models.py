@@ -96,7 +96,7 @@ class Tenant(Base):
     markup_131k = Column(Numeric(18, 6), default=0)
     has_special_energy_right = Column(Boolean, default=False)
     show_special_energy = Column(Boolean, default=True)
-    special_energy_address = Column(String(34))
+    special_energy_address = Column(String(34, collation='utf8mb4_bin'), unique=True, nullable=True)
     markup_special = Column(Numeric(18, 6), default=0)
     created_at = Column(DateTime, default=datetime.utcnow)
     is_banned = Column(Boolean, default=False)

@@ -249,19 +249,45 @@ async def cb_tenant_recharge(call: CallbackQuery, current_tenant: Tenant, sessio
         pass
 
 
+ALLOWED_TENANT_RECHARGE_PRESETS = {50, 100, 200, 500}
+
+
+def _tenant_has_active_vip(tenant: Tenant, now: datetime | None = None) -> bool:
+    from utils.time_utils import utc_now
+    now = now or utc_now()
+    if not tenant or not getattr(tenant, "has_special_energy_right", False):
+        return False
+    special_exp = getattr(tenant, "special_expire_time", None)
+    if special_exp is not None:
+        return special_exp > now
+    return bool(tenant.expire_time and tenant.expire_time > now)
+
+
 # 2. 响应：点击快捷金额按钮 (跳过输入，秒级出单)
 @tenant_router.callback_query(F.data.startswith("recharge_amt:"))
 async def cb_recharge_preset(call: CallbackQuery, current_tenant: Tenant, session: AsyncSession):
+    if not _tenant_has_active_vip(current_tenant):
+        return await call.answer("⚠️ 仅有效特价 VIP 租户可使用本金充值通道。", show_alert=True)
+
+    parts = call.data.split(":")
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await call.answer("❌ 参数非法，请重新选择。", show_alert=True)
+
+    base_amount = int(parts[1])
+    if base_amount not in ALLOWED_TENANT_RECHARGE_PRESETS:
+        return await call.answer("❌ 非法的快捷充值档位，请从菜单重新选择。", show_alert=True)
+
     await call.answer()
-    base_amount = int(call.data.split(":")[1])
-    
     wait_msg = await call.message.edit_text("🔄 正在为您分配专属充值通道，请稍候...", parse_mode="HTML")
     await _generate_tenant_tail_order(wait_msg, base_amount, current_tenant, session, call.from_user.id)
 
 
 # 3. 响应：点击自定义金额按钮 (进入输入等待状态)
 @tenant_router.callback_query(F.data == "recharge_custom")
-async def cb_recharge_custom(call: CallbackQuery, state: FSMContext):
+async def cb_recharge_custom(call: CallbackQuery, current_tenant: Tenant, state: FSMContext):
+    if not _tenant_has_active_vip(current_tenant):
+        return await call.answer("⚠️ 仅有效特价 VIP 租户可使用本金充值通道。", show_alert=True)
+
     await call.answer()
     await call.message.edit_text(
         "✏️ <b>请输入您要充值的本金金额（整数）：</b>\n\n"
@@ -274,14 +300,22 @@ async def cb_recharge_custom(call: CallbackQuery, state: FSMContext):
 # 4. 响应：处理自定义输入金额 (接住状态机)
 @tenant_router.message(TenantDepositFSM.waiting_for_amount)
 async def process_tenant_deposit_amount(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
-    if message.text.strip().lower() == '/cancel':
+    if not _tenant_has_active_vip(current_tenant):
+        await state.clear()
+        return await message.answer("⚠️ 您的特价 VIP 权限已失效，无法使用本金充值通道。")
+
+    if not message.text:
+        return await message.answer("❌ 请输入纯数字整数金额，或发送 /cancel 取消。")
+
+    raw_text = message.text.strip()
+    if raw_text.lower() == '/cancel':
         await state.clear()
         return await message.answer("✅ 已取消本金充值操作。")
 
-    if not message.text.isdigit():
-        return await message.answer("❌ 格式错误！请输入有效的【纯数字整数】金额：")
+    if len(raw_text) > 6 or not raw_text.isdigit():
+        return await message.answer("❌ 格式错误！请输入有效的【1-6位纯数字整数】金额：")
 
-    base_amount = int(message.text.strip())
+    base_amount = int(raw_text)
     if base_amount < 10:
         return await message.answer("❌ 充值金额不可低于 10 TRX，请重新输入：")
 
@@ -791,34 +825,48 @@ async def tenant_renew_bot_handler(message: Message, current_tenant: Tenant, ses
 
 # 拦截续费套餐点击，生成去重偏移账单
 @tenant_router.callback_query(F.data.startswith("tenant_renew:"))
-async def tenant_renew_pkg_callback(call: CallbackQuery, session: AsyncSession):
+async def tenant_renew_pkg_callback(call: CallbackQuery, current_tenant: Tenant, session: AsyncSession):
     parts = call.data.split(":")
-    if len(parts) != 2: return await call.answer()
-    day = parts[1]
-    
+    if len(parts) != 2:
+        return await call.answer()
+    day = parts[1].strip()
+    if day == "_is_open" or not day.isdigit() or int(day) <= 0:
+        return await call.answer("❌ 非法的套餐天数参数。", show_alert=True)
+
     sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
     clone_fee_str = getattr(sys_config, "clone_fee_config", "{}")
-    
-    try: 
+
+    try:
         fee_data = json.loads(clone_fee_str)
-    except Exception: 
+    except Exception:
         fee_data = {}
-    
+
+    if not fee_data.get("_is_open", True):
+        return await call.answer("⚠️ 目前系统暂停机器续费服务，请稍后再试。", show_alert=True)
+
     price = fee_data.get(day)
-    if not price:
+    if price is None:
         await call.answer()
-        try: await call.message.edit_text("❌ 该续费套餐不存在或已下架，请重新选择。")
-        except TelegramBadRequest: pass
+        try:
+            await call.message.edit_text("❌ 该续费套餐不存在或已下架，请重新选择。")
+        except TelegramBadRequest:
+            pass
         return
-        
+
+    try:
+        base_price = Decimal(str(price))
+        if not base_price.is_finite() or base_price <= 0:
+            raise ValueError
+    except Exception:
+        return await call.answer("❌ 该续费套餐价格配置异常，请联系管理员。", show_alert=True)
+
     day_label = f"{day}天" if str(day).isdigit() else str(day)
-    
+
     # 🌟 核心容错与金额去重算法
     try:
         now = datetime.utcnow()
         valid_time_limit = now - timedelta(minutes=10)
-        base_price = Decimal(str(price))
-        
+
         # 查询过去 10 分钟内 PENDING 的续费/开通订单防撞车
         stmt = select(SaaSOrder.price).where(
             SaaSOrder.status == 'PENDING',
@@ -834,7 +882,7 @@ async def tenant_renew_pkg_callback(call: CallbackQuery, session: AsyncSession):
         while final_price in occupied_prices:
             final_price += Decimal("0.01")
 
-        # 入库 (order_type 设为 clone，配合 /test_pay 走老客户时间累加逻辑)
+        # 入库 (order_type 设为 clone，Batch 5 中将独立升级为 renew)
         new_order = SaaSOrder(
             tg_user_id=call.from_user.id,
             order_type='clone',
@@ -844,10 +892,10 @@ async def tenant_renew_pkg_callback(call: CallbackQuery, session: AsyncSession):
         )
         session.add(new_order)
         await session.commit()
-        await session.refresh(new_order) 
-        
+        await session.refresh(new_order)
+
         await call.answer()
-        
+
         master_wallet = getattr(sys_config, "master_receive_address", "未配置全站收款地址")
         text = (
             "🧾 <b>续费订单确认</b>\n"
@@ -866,17 +914,17 @@ async def tenant_renew_pkg_callback(call: CallbackQuery, session: AsyncSession):
             "系统采用智能尾数识别，请<b>务必、一分不差地</b>支付上方显示的带小数点的精确金额！多付或少付均无法自动核销，且概不退还！\n\n"
             "<i>支付完成后，系统将在 1 分钟内自动为您增加授权天数。若订单超时请重新获取账单。</i>"
         )
-        
+
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ 关闭账单", callback_data="close_tenant_bill")]
         ])
-        
+
         try:
             await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
         except TelegramBadRequest:
             pass
 
-    except Exception as e:
+    except Exception:
         await session.rollback()
         await call.answer("❌ 续费账单生成失败，系统数据库异常，请联系管理员！", show_alert=True)
 
@@ -951,9 +999,6 @@ async def tenant_transactions_handler(message: Message, current_tenant: Tenant, 
 # =====================================================================
 # ✨ 新增模块 C：⚡ 开通特价 (增值功能插件购买流)
 # =====================================================================
-# =====================================================================
-# ✨ 新增模块 C：⚡ 开通特价 (增值功能插件购买流)
-# =====================================================================
 @tenant_router.message(StateFilter('*'), F.text == "⚡ 开通特价")
 async def tenant_special_feature_handler(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
     await state.clear()
@@ -962,35 +1007,34 @@ async def tenant_special_feature_handler(message: Message, current_tenant: Tenan
     
     # 💡 绝版保护后端防线：拦截通过点旧聊天记录按钮进来的无权限用户
     is_global_enabled = getattr(sys_config, "is_special_energy_global_enabled", True)
-    now = datetime.utcnow()
-    is_active_vip = current_tenant.has_special_energy_right and current_tenant.expire_time > now
+    is_active_vip = _tenant_has_active_vip(current_tenant)
     
     if not is_global_enabled and not is_active_vip:
         return await message.answer("⚠️ <b>平台已关闭特价功能授权</b>\n您的专属特权已失效或未开通，无法访问此功能。", parse_mode="HTML")
         
     spec_fee_str = getattr(sys_config, "special_auth_config", "{}")
-    # ... 保留下方原有的解析 spec_data 与渲染面板代码不变 ...
 
     try:
         spec_data = json.loads(spec_fee_str)
     except Exception:
         spec_data = {}
 
-    sorted_spec = sorted(spec_data.keys(), key=lambda x: int(x) if str(x).isdigit() else 0)
+    sorted_spec = sorted(
+        [k for k in spec_data.keys() if k != "_is_open"],
+        key=lambda x: int(x) if str(x).isdigit() else 0,
+    )
 
     if not sorted_spec:
         return await message.answer("⚠️ <b>当前暂无可用的特价插件套餐数据，请联系母平台客服。</b>", parse_mode="HTML")
 
-    # 1. 计算剩余有效时间（对齐续费机器的逻辑）
     now = datetime.utcnow()
-    expire_time = current_tenant.expire_time
-    if expire_time > now:
+    expire_time = getattr(current_tenant, "special_expire_time", None) or current_tenant.expire_time
+    if expire_time and expire_time > now:
         remaining_days = (expire_time - now).days
     else:
         remaining_days = 0
 
-    # 2. 判断租户当前状态并对齐 UI
-    if current_tenant.has_special_energy_right:
+    if current_tenant.has_special_energy_right and expire_time:
         status_text = (
             "✅ <b>当前状态：已开通</b>\n"
             f"⏱ <b>当前到期时间：</b> \n<code>{expire_time.strftime('%Y-%m-%d %H:%M:%S')}</code>\n"
@@ -1012,42 +1056,53 @@ async def tenant_special_feature_handler(message: Message, current_tenant: Tenan
     for day in sorted_spec:
         price = spec_data[day]
         day_label = f"{day}天" if str(day).isdigit() else str(day)
-        # 复用续费的购买回调流，将类型标记为 'special'
         kb_builder.row(InlineKeyboardButton(text=f"🔥 开通 {day_label} - {float(price):.1f} USDT", callback_data=f"tenant_buy_plugin:special:{day}"))
 
     await message.answer(text, reply_markup=kb_builder.as_markup(), parse_mode="HTML")
 
 # 拦截插件购买套餐点击，生成去重偏移账单
 @tenant_router.callback_query(F.data.startswith("tenant_buy_plugin:special:"))
-async def tenant_buy_plugin_callback(call: CallbackQuery, session: AsyncSession):
+async def tenant_buy_plugin_callback(call: CallbackQuery, current_tenant: Tenant, session: AsyncSession):
     parts = call.data.split(":")
-    if len(parts) != 3: return await call.answer()
-    day = parts[2]
-    
+    if len(parts) != 3:
+        return await call.answer()
+    day = parts[2].strip()
+    if day == "_is_open" or not day.isdigit() or int(day) <= 0:
+        return await call.answer("❌ 非法的套餐天数参数。", show_alert=True)
+
     sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
+    is_global_enabled = getattr(sys_config, "is_special_energy_global_enabled", True)
+    if not is_global_enabled and not _tenant_has_active_vip(current_tenant):
+        return await call.answer("⚠️ 平台已关闭特价功能授权，无法购买该套餐。", show_alert=True)
+
     spec_fee_str = getattr(sys_config, "special_auth_config", "{}")
-    
-    try: 
+    try:
         fee_data = json.loads(spec_fee_str)
-    except Exception: 
+    except Exception:
         fee_data = {}
-    
+
     price = fee_data.get(day)
-    if not price:
+    if price is None:
         await call.answer()
-        try: await call.message.edit_text("❌ 该增值套餐不存在或已下架，请重新选择。")
-        except TelegramBadRequest: pass
+        try:
+            await call.message.edit_text("❌ 该增值套餐不存在或已下架，请重新选择。")
+        except TelegramBadRequest:
+            pass
         return
-        
+
+    try:
+        base_price = Decimal(str(price))
+        if not base_price.is_finite() or base_price <= 0:
+            raise ValueError
+    except Exception:
+        return await call.answer("❌ 该增值套餐价格配置异常，请联系管理员。", show_alert=True)
+
     day_label = f"{day}天" if str(day).isdigit() else str(day)
-    
-    # 🌟 核心容错与金额去重算法
+
     try:
         now = datetime.utcnow()
         valid_time_limit = now - timedelta(minutes=10)
-        base_price = Decimal(str(price))
-        
-        # 查询过去 10 分钟内 PENDING 的订单防撞车
+
         stmt = select(SaaSOrder.price).where(
             SaaSOrder.status == 'PENDING',
             SaaSOrder.created_at >= valid_time_limit
@@ -1062,7 +1117,6 @@ async def tenant_buy_plugin_callback(call: CallbackQuery, session: AsyncSession)
         while final_price in occupied_prices:
             final_price += Decimal("0.01")
 
-        # 入库 (order_type 设为 special)
         new_order = SaaSOrder(
             tg_user_id=call.from_user.id,
             order_type='special',
@@ -1072,10 +1126,10 @@ async def tenant_buy_plugin_callback(call: CallbackQuery, session: AsyncSession)
         )
         session.add(new_order)
         await session.commit()
-        await session.refresh(new_order) 
-        
+        await session.refresh(new_order)
+
         await call.answer()
-        
+
         master_wallet = getattr(sys_config, "master_receive_address", "未配置全站收款地址")
         text = (
             "🧾 <b>特价插件订单确认</b>\n"
@@ -1094,19 +1148,31 @@ async def tenant_buy_plugin_callback(call: CallbackQuery, session: AsyncSession)
             "系统采用智能尾数识别，请<b>务必、一分不差地</b>支付上方显示的带小数点的精确金额！\n\n"
             "<i>支付完成后，系统将在 1 分钟内自动为您激活特价功能特权。</i>"
         )
-        
+
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ 关闭账单", callback_data="close_tenant_bill")]
         ])
-        
+
         try:
             await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
         except TelegramBadRequest:
             pass
 
-    except Exception as e:
+    except Exception:
         await session.rollback()
         await call.answer("❌ 插件账单生成失败，系统数据库异常，请联系管理员！", show_alert=True)
+
+
+async def _ensure_special_settings_permission(session: AsyncSession, current_tenant: Tenant) -> tuple[bool, str]:
+    sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
+    is_global_enabled = getattr(sys_config, "is_special_energy_global_enabled", True)
+    is_active_vip = _tenant_has_active_vip(current_tenant)
+    if not is_global_enabled and not is_active_vip:
+        return False, "⚠️ 平台已关闭特价功能配置，且您的特权未激活或已过期。"
+    if not current_tenant.has_special_energy_right or not is_active_vip:
+        return False, "⚠️ 您尚未开通特价功能或特权已过期，请先续费特价插件。"
+    return True, "OK"
+
 
 # =====================================================================
 # ✨ 模块 D：⚙️ 特价设置 (地址与双档位一口价管理)
@@ -1114,40 +1180,29 @@ async def tenant_buy_plugin_callback(call: CallbackQuery, session: AsyncSession)
 @tenant_router.message(StateFilter('*'), F.text == "⚙️ 特价设置")
 async def tenant_special_settings_handler(message: Message, current_tenant: Tenant, state: FSMContext, session: AsyncSession):
     await state.clear()
-    
-    # 💡 绝版保护后端防线
-    sys_config = await session.scalar(select(SystemConfig).where(SystemConfig.id == 1))
-    is_global_enabled = getattr(sys_config, "is_special_energy_global_enabled", True)
-    now = datetime.utcnow()
-    is_active_vip = current_tenant.has_special_energy_right and current_tenant.expire_time > now
-    
-    if not is_global_enabled and not is_active_vip:
-        return await message.answer("⚠️ <b>平台已关闭特价功能配置</b>\n您的专属特权已失效或未开通，无法访问此功能。", parse_mode="HTML")
-    
-    if not current_tenant.has_special_energy_right:
-        return await message.answer("⚠️ <b>您尚未开通特价功能！</b>\n请先点击键盘上的【⚡ 开通特价】了解并订阅该服务。", parse_mode="HTML")
-        
+
+    ok, err_msg = await _ensure_special_settings_permission(session, current_tenant)
+    if not ok:
+        return await message.answer(err_msg, parse_mode="HTML")
+
     special_addr = current_tenant.special_energy_address if current_tenant.special_energy_address else "未设置"
     price_65k = float(getattr(current_tenant, 'special_price_65k', 0.0) or 0.0)
     price_131k = float(getattr(current_tenant, 'special_price_131k', 0.0) or 0.0)
     duration = getattr(current_tenant, 'special_energy_duration', '1h')
-    
-    # =====================================================================
-    # 🚥 核心新增：动态计算当前特价运行状态 (必须有地址且至少开启一个价格)
-    # =====================================================================
+
     is_fully_configured = current_tenant.special_energy_address and (price_65k > 0 or price_131k > 0)
     status_text = "🟢 <b>已启用生效</b>" if is_fully_configured else "🔴 <b>未启用 (缺少地址或价格配置)</b>"
-    
+
     str_65k = f"{price_65k:.2f} TRX" if price_65k > 0 else "未开启"
     str_131k = f"{price_131k:.2f} TRX" if price_131k > 0 else "未开启"
-    
+
     dur_5m_status = " 🟢 运行中" if duration == '5m' else ""
     dur_1h_status = " 🟢 运行中" if duration == '1h' else ""
-    
+
     text = (
         "⚙️ <b>特价功能核心设置</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"🚥 <b>当前特价运行状态</b>：{status_text}\n"  # 👈 新增状态指示灯
+        f"🚥 <b>当前特价运行状态</b>：{status_text}\n"
         f"📥 <b>特价静默发货地址</b>：\n<code>{special_addr}</code>\n\n"
         f"💰 <b>65K 特价静默价格</b>：<code>{str_65k}</code>\n"
         f"💰 <b>131K 特价静默价格</b>：<code>{str_131k}</code>\n"
@@ -1156,7 +1211,7 @@ async def tenant_special_settings_handler(message: Message, current_tenant: Tena
         "━━━━━━━━━━━━━━━━━━\n"
         "👇 请选择您要配置的项目："
     )
-    
+
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📝 设置/修改特价地址", callback_data="tenant_set_special_addr")],
         [
@@ -1172,26 +1227,33 @@ async def tenant_special_settings_handler(message: Message, current_tenant: Tena
 
 @tenant_router.callback_query(F.data.in_(["tenant_set_dur_5m", "tenant_set_dur_1h"]))
 async def cb_set_special_duration(call: CallbackQuery, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
-    """处理租户动态修改特价能量时效"""
+    """处理租户动态修改特价能量时效（服务端复核特价权限，修复 F-12）"""
+    ok, err_msg = await _ensure_special_settings_permission(session, current_tenant)
+    if not ok:
+        return await call.answer(err_msg, show_alert=True)
+
     new_dur = '5m' if call.data == "tenant_set_dur_5m" else '1h'
     await session.execute(
         update(Tenant).where(Tenant.id == current_tenant.id).values(special_energy_duration=new_dur)
     )
     await session.commit()
-    # 同步更新内存对象供下文渲染
     current_tenant.special_energy_duration = new_dur
-    
+
     try:
         await call.message.delete()
     except Exception:
         pass
-        
-    # 重新渲染主界面并提示 (🚀 核心修复：补齐了原本丢失的 session 参数，防止奔溃)
+
     await tenant_special_settings_handler(call.message, current_tenant, state, session)
     await call.answer(f"✅ 时效已成功切换为 {'5 分钟' if new_dur == '5m' else '1 小时'}！", show_alert=False)
+
 # --- 1. 设置特价发货地址 ---
 @tenant_router.callback_query(F.data == "tenant_set_special_addr")
-async def trigger_set_special_addr(call: CallbackQuery, state: FSMContext):
+async def trigger_set_special_addr(call: CallbackQuery, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
+    ok, err_msg = await _ensure_special_settings_permission(session, current_tenant)
+    if not ok:
+        return await call.answer(err_msg, show_alert=True)
+
     await call.answer()
     await state.set_state(TenantSpecialFSM.wait_special_address)
     text = "✏️ 请输入您的特价能量【绝对静默】发货波场地址\n⚠️ <i>必须是以大写 T 开头的 34 位有效波场地址！</i>\n<i>发送 /cancel 取消操作</i>"
@@ -1202,94 +1264,142 @@ async def trigger_set_special_addr(call: CallbackQuery, state: FSMContext):
 
 @tenant_router.message(TenantSpecialFSM.wait_special_address)
 async def process_set_special_addr(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
+    from sqlalchemy.exc import IntegrityError
+    from utils.address_guard import validate_tenant_special_address
+
+    ok_perm, perm_msg = await _ensure_special_settings_permission(session, current_tenant)
+    if not ok_perm:
+        await state.clear()
+        return await message.answer(perm_msg)
+
     if not message.text:
         return await message.answer("❌ 请输入有效的文本格式地址！")
-    if message.text.strip() == "/cancel":
+    if message.text.strip().lower() == "/cancel":
         await state.clear()
         return await message.answer("✅ 操作已取消。")
-        
-    addr = message.text.strip()
-    if not is_valid_tron_address(addr):
-        return await message.answer("❌ 地址格式不正确！必须是以大写 T 开头的 34 位波场地址。请重新输入：")
-        
+
+    ok_addr, addr_msg, normalized_addr = await validate_tenant_special_address(
+        session,
+        message.text,
+        current_tenant_id=current_tenant.id,
+    )
+    if not ok_addr or not normalized_addr:
+        return await message.answer(addr_msg)
+
     try:
-        await session.execute(update(Tenant).where(Tenant.id == current_tenant.id).values(special_energy_address=addr))
+        await session.execute(
+            update(Tenant)
+            .where(Tenant.id == current_tenant.id)
+            .values(special_energy_address=normalized_addr)
+        )
         await session.commit()
+        current_tenant.special_energy_address = normalized_addr
         await state.clear()
-        await message.answer(f"✅ <b>特价发货地址设置成功！</b>\n\n您的专属绝对静默收货地址已更新为：\n<code>{addr}</code>", parse_mode="HTML")
-        # 🚀 核心修复：自动弹回特价设置主面板
+        await message.answer(
+            f"✅ <b>特价发货地址设置成功！</b>\n\n您的专属绝对静默收货地址已更新为：\n<code>{normalized_addr}</code>",
+            parse_mode="HTML",
+        )
         await tenant_special_settings_handler(message, current_tenant, state, session)
-    except Exception as e:
+    except IntegrityError:
         await session.rollback()
-        await message.answer(f"❌ 设置失败，发生数据库系统异常。\n错误日志：{str(e)}")
+        await message.answer("❌ 该特价收款地址已被其他代理商绑定，请更换您专属的波场钱包地址。")
+    except Exception:
+        await session.rollback()
+        await message.answer("❌ 设置失败，发生系统异常，请稍后重试。")
         await state.clear()
 
 # --- 2. 设置特价静默出售价格 (一口价) ---
 @tenant_router.callback_query(F.data == "tenant_set_special_65k")
-async def trigger_set_special_65k(call: CallbackQuery, state: FSMContext):
+async def trigger_set_special_65k(call: CallbackQuery, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
+    ok, err_msg = await _ensure_special_settings_permission(session, current_tenant)
+    if not ok:
+        return await call.answer(err_msg, show_alert=True)
+
     await call.answer()
     await state.set_state(TenantSpecialFSM.wait_special_price_65k)
     text = "✏️ 请输入您的 <b>65K 能量</b> 特价静默出售一口价 (TRX)\n<i>💡 提示：输入 0 表示关闭/不售卖此档位</i>\n例如: 0.5\n<i>发送 /cancel 取消操作</i>"
-    try: await call.message.edit_text(text, parse_mode="HTML")
-    except TelegramBadRequest: pass
+    try:
+        await call.message.edit_text(text, parse_mode="HTML")
+    except TelegramBadRequest:
+        pass
 
 @tenant_router.message(TenantSpecialFSM.wait_special_price_65k)
 async def process_set_special_65k(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
-    if not message.text: return await message.answer("❌ 请输入有效的纯数字！")
-    if message.text.strip() == "/cancel":
+    ok_perm, perm_msg = await _ensure_special_settings_permission(session, current_tenant)
+    if not ok_perm:
+        await state.clear()
+        return await message.answer(perm_msg)
+
+    if not message.text:
+        return await message.answer("❌ 请输入有效的纯数字！")
+    if message.text.strip().lower() == "/cancel":
         await state.clear()
         return await message.answer("✅ 操作已取消。")
-        
+
     try:
         new_price = Decimal(message.text.strip())
-        if new_price < 0: raise ValueError
+        if not new_price.is_finite() or new_price < 0:
+            raise ValueError
     except Exception:
         return await message.answer("❌ 格式错误，请输入大于或等于 0 的有效数字：")
-        
+
     try:
         await session.execute(update(Tenant).where(Tenant.id == current_tenant.id).values(special_price_65k=new_price))
         await session.commit()
+        current_tenant.special_price_65k = new_price
         await state.clear()
         status_text = f"<b>{float(new_price):.2f} TRX</b>" if new_price > 0 else "<b>已关闭</b>"
         await message.answer(f"✅ <b>65K 档位设置成功！</b>\n当前 65K 零售一口价设定为: {status_text}", parse_mode="HTML")
-        # 🚀 核心修复：自动弹回特价设置主面板
         await tenant_special_settings_handler(message, current_tenant, state, session)
-    except Exception as e:
+    except Exception:
         await session.rollback()
-        await message.answer(f"❌ 设置失败，发生数据库系统异常。\n错误日志：{str(e)}")
+        await message.answer("❌ 设置失败，发生系统异常，请稍后重试。")
         await state.clear()
 
 # --- 3. 设置 131K 独立一口价 ---
 @tenant_router.callback_query(F.data == "tenant_set_special_131k")
-async def trigger_set_special_131k(call: CallbackQuery, state: FSMContext):
+async def trigger_set_special_131k(call: CallbackQuery, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
+    ok, err_msg = await _ensure_special_settings_permission(session, current_tenant)
+    if not ok:
+        return await call.answer(err_msg, show_alert=True)
+
     await call.answer()
     await state.set_state(TenantSpecialFSM.wait_special_price_131k)
     text = "✏️ 请输入您的 <b>131K 能量</b> 特价静默出售一口价 (TRX)\n<i>💡 提示：输入 0 表示关闭/不售卖此档位</i>\n例如: 1.0\n<i>发送 /cancel 取消操作</i>"
-    try: await call.message.edit_text(text, parse_mode="HTML")
-    except TelegramBadRequest: pass
+    try:
+        await call.message.edit_text(text, parse_mode="HTML")
+    except TelegramBadRequest:
+        pass
 
 @tenant_router.message(TenantSpecialFSM.wait_special_price_131k)
 async def process_set_special_131k(message: Message, current_tenant: Tenant, session: AsyncSession, state: FSMContext):
-    if not message.text: return await message.answer("❌ 请输入有效的纯数字！")
-    if message.text.strip() == "/cancel":
+    ok_perm, perm_msg = await _ensure_special_settings_permission(session, current_tenant)
+    if not ok_perm:
+        await state.clear()
+        return await message.answer(perm_msg)
+
+    if not message.text:
+        return await message.answer("❌ 请输入有效的纯数字！")
+    if message.text.strip().lower() == "/cancel":
         await state.clear()
         return await message.answer("✅ 操作已取消。")
-        
+
     try:
         new_price = Decimal(message.text.strip())
-        if new_price < 0: raise ValueError
+        if not new_price.is_finite() or new_price < 0:
+            raise ValueError
     except Exception:
         return await message.answer("❌ 格式错误，请输入大于或等于 0 的有效数字：")
-        
+
     try:
         await session.execute(update(Tenant).where(Tenant.id == current_tenant.id).values(special_price_131k=new_price))
         await session.commit()
+        current_tenant.special_price_131k = new_price
         await state.clear()
         status_text = f"<b>{float(new_price):.2f} TRX</b>" if new_price > 0 else "<b>已关闭</b>"
         await message.answer(f"✅ <b>131K 档位设置成功！</b>\n当前 131K 零售一口价设定为: {status_text}", parse_mode="HTML")
-            # 🚀 核心修复：自动弹回特价设置主面板
         await tenant_special_settings_handler(message, current_tenant, state, session)
-    except Exception as e:
+    except Exception:
         await session.rollback()
-        await message.answer(f"❌ 设置失败，发生数据库系统异常。\n错误日志：{str(e)}")
+        await message.answer("❌ 设置失败，发生系统异常，请稍后重试。")
         await state.clear()
